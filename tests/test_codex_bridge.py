@@ -389,6 +389,8 @@ class CodexBridgeRegressionTests(unittest.TestCase):
     def test_p1_6_open_project_timeout_is_honest(self) -> None:
         fake_dir = self.root / "new_proj"
         with mock.patch.object(cb, "find_codex_exe", return_value=Path("codex.exe")), \
+             mock.patch.object(cb, "_supports_app_command", return_value=True), \
+             mock.patch.dict(os.environ, {"DISPLAY": ":0"}), \
              mock.patch.object(cb.subprocess, "run", side_effect=subprocess.TimeoutExpired(cmd=["codex"], timeout=5)):
             rc, res = _run_cli(["open-project", "--path", str(fake_dir), "--codex-home", str(self.codex_home), "--timeout", "5"])
         self.assertEqual(rc, 1)
