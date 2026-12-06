@@ -8,6 +8,11 @@ By default, `new` starts a short-lived `codex app-server --listen stdio://` to c
 
 Follow-up requests go through `codex queue` for Codex App to consume in the loaded thread. You can watch them run and type a correction, constraint, or question in that same thread. The synchronization cursor used by `sync` stays separate from the listener position used by `watch` and `send`. Before sending the next request, the agent reads the intervening user messages and Codex replies from the local rollout, so the conversation continues on the same Thread ID.
 
+## Prerequisites
+
+- **Python 3.9+** must be installed before using this skill (standard library only; no `pip` packages required). macOS and Linux usually ship with `python3`; on Windows, install Python 3.9+ first (for example `winget install Python.Python.3.12` or from [python.org](https://www.python.org/downloads/)).
+- Local **Codex Desktop** or **Codex CLI** with `queue` and `app-server` support.
+
 ## Install with an agent (Recommended)
 
 Replace `<TARGET_AGENT>` with the agent you want to install for (for example `Antigravity`, `Claude Code`, `Pi`, or `OpenCode`), then paste the whole prompt into your coding agent.
@@ -21,7 +26,7 @@ Install the codex-collaboration skill for <TARGET_AGENT> from https://github.com
    - Pi: ~/.pi/agent/skills (or ~/.agents/skills)
    - OpenCode: ~/.config/opencode/skills
    - Other agents: the agent's documented global skills directory (for example ~/.agents/skills)
-2. Run python (or python3) <installed-skill>/scripts/codex_bridge.py doctor. Report the selected executable, watcher backend, queue and App Server capabilities. If installation or doctor fails, report the actual error. Keep Codex’s global state and SQLite files read-only.
+2. Verify that Python 3.9+ is available on this machine (on Windows, ignore the Microsoft Store `python.exe` stub). If Python 3.9+ is missing, tell me how to install it first (for example `winget install Python.Python.3.12` on Windows) and stop until Python is ready. Otherwise run python (or python3) <installed-skill>/scripts/codex_bridge.py doctor and report the selected executable, watcher backend, queue and App Server capabilities. If installation or doctor fails, report the actual error. Keep Codex’s global state and SQLite files read-only.
 3. After the check, proactively give me a short guide tailored to <TARGET_AGENT>. Include a one-sentence trigger, how to choose a project or resume a Thread ID, how to open the thread in Codex App and step in, how to update the skill later, and how to troubleshoot runtime or discovery errors (noting if I need to refresh the skills panel or open a new session). Stop after installation and the guide. Wait for my instruction before starting or enqueueing a conversation.
 ```
 

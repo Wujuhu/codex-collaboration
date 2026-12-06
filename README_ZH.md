@@ -8,6 +8,11 @@
 
 后续请求通过 `codex queue` 交给 Codex App，由它在已加载的线程中消费。你可以实时关注进展，并在同一个线程里直接补充要求、纠偏或提问。`sync` 使用的同步游标独立于 `watch` 和 `send` 的监听位置。Agent 下次投递前会从本地 rollout 读取这段时间的人工发言和 Codex 回复，继续沿用同一个 Thread ID。
 
+## 前置要求
+
+- 使用前请确保本机已安装 **Python 3.9 或更高版本**（仅用标准库，无需 `pip` 安装第三方包）。macOS 和 Linux 通常自带 `python3`；Windows 需先自行安装 Python 3.9+（例如执行 `winget install Python.Python.3.12` 或从 [python.org](https://www.python.org/downloads/) 下载）。
+- 本机已安装支持 `queue` 与 `app-server` 的 **Codex Desktop** 或 **Codex CLI**。
+
 ## 交给 Agent 一键安装（推荐）
 
 将 `<TARGET_AGENT>` 替换为你要安装的 Agent 名称（例如 `Antigravity`、`Claude Code`、`Pi`、`OpenCode`），再把整段提示发给你的 Coding Agent 即可。
@@ -21,7 +26,7 @@
    - Pi：~/.pi/agent/skills（或 ~/.agents/skills）
    - OpenCode：~/.config/opencode/skills
    - 其他 Agent：其文档指定的全局技能目录（例如 ~/.agents/skills）
-2. 运行 python（或 python3）<已安装技能目录>/scripts/codex_bridge.py doctor，报告选中的 Codex 可执行文件、监听后端、队列和 App Server 能力。安装或自检失败时报告实际错误。Codex 全局状态和 SQLite 文件只读。
+2. 先检查本机是否存在可用的 Python 3.9+（Windows 注意区分 Microsoft Store 占位符 `python.exe`）。若未安装 Python 3.9+，先提示我安装 Python（例如 Windows 上 `winget install Python.Python.3.12`）并暂停等待装好后再继续；若已就绪，运行 python（或 python3）<已安装技能目录>/scripts/codex_bridge.py doctor，报告选中的 Codex 可执行文件、监听后端、队列和 App Server 能力。安装或自检失败时报告实际错误。Codex 全局状态和 SQLite 文件只读。
 3. 自检结束后，主动给我一份适配 <TARGET_AGENT> 的简明用法。包括如何一句话触发、怎么选项目或用 Thread ID 续接、怎么在 Codex App 点开并随时介入、后续如何更新以及异常时怎么排查（并提示如需生效请刷新技能列表或新开会话）。完成安装和说明后停下，等我指示再新建对话或投递消息。
 ```
 
