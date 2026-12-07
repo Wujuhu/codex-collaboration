@@ -56,11 +56,11 @@ Continue using the same thread for follow-ups on the same task, honoring new use
 
 ## Thread footer
 
-After each Codex turn, present the substantive answer first and append a single-line compact footer at the bottom (use `<sub>...</sub>` in HTML-capable GUI hosts; use Markdown italics `*...*` in plain-terminal hosts; match the user's language). Only display fields backed by observed tool output.
+After each Codex turn, present the substantive answer first and append a single-line compact footer at the bottom (use `<sub>...</sub>` in HTML-capable GUI hosts; use Markdown italics `*...*` in plain-terminal hosts; match the user's language). Only display fields backed by observed tool output. Do not add an `ID` prefix before the Thread ID, do not display read-only/writable sandbox labels, and do not show synced desktop message counts.
 
-- **New thread (first turn)**: include `Codex:`, confirmed title (when present), location (project name or Recent), `new/<sandbox>` (`新建/只读` or `新建/可写`), and the full Thread ID. Note that the user can open it from the Codex App sidebar to step in when `desktop_source_eligible` is `true`, and append a brief status note immediately if `exec` fallback, timeout, or unverified writer lock release occurred.
-- **First bind to an existing thread**: include `Codex:`, verified title and project name only when observed (omit unknown sandbox, title, or project), `bound` (`绑定`), and the full Thread ID.
-- **Follow-up turns on the same thread**: keep it minimal with `Codex:`, thread title (when known), `resume <last 8 chars of ID>` (`续接 <后8位ID>` — use the **last 8 characters** because UUIDv7 shares its prefix within ~65.5s), synced human message count only when `> 0` (`已同步桌面插话 N 条`), and turn duration in seconds when available. Append a brief status note only on timeout, rollout gap, or uncertain delivery.
+- **New thread (first turn)**: include `Codex:`, confirmed title (when present), location (project name or Recent / `最近聊天`), `new chat` (`新对话`), the full Thread ID, and turn duration in seconds when available. Note that the user can open it from the Codex App sidebar to step in when `desktop_source_eligible` is `true`, and append a brief status note immediately if `exec` fallback, timeout, or unverified writer lock release occurred.
+- **First bind to an existing thread**: include `Codex:`, verified title and project name only when observed (omit unknown title or project), `continue existing` (`继续旧对话`), the full Thread ID, and turn duration in seconds when available.
+- **Follow-up turns on the same thread**: keep it minimal with `Codex:`, thread title (when known), `continue …<last 8 chars of ID>` (`续聊 …<后8位ID>` — use the **last 8 characters** with a leading ellipsis because UUIDv7 shares its prefix within ~65.5s), and turn duration in seconds when available. Append a brief status note only on timeout, rollout gap, or uncertain delivery.
 
 ## Local execution boundaries
 
