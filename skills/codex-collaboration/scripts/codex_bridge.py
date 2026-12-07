@@ -5,6 +5,7 @@ Subcommands:
   projects      List registered Codex Desktop projects and check match against a workspace path.
   open-project  Create (if needed) and request Codex Desktop to open/register a workspace project.
   new           Start a new local Codex thread (under a project or as a projectless Recent chat).
+  rename        Rename a local Codex thread via official `thread/name/set` without acquiring its writer lock.
   list          List recent local Codex threads (filtering out internal subagents by default).
   find          Locate local rollout history and return a complete-line cursor for plain JSONL.
   sync          Incrementally read newly appended user/assistant messages with exact byte-cursor commits.
@@ -1997,6 +1998,18 @@ class _AppServerRpcError(Exception):
         super().__init__(f"{method} failed: {info.get('message') or value}")
 
 
+MAX_THREAD_TITLE_LENGTH = 200
+
+
+def _normalize_thread_title(raw: str) -> str:
+    cleaned = " ".join(raw.split())
+    if not cleaned:
+        raise ValueError("Thread title must not be empty.")
+    if len(cleaned) > MAX_THREAD_TITLE_LENGTH:
+        raise ValueError(f"Thread title exceeds {MAX_THREAD_TITLE_LENGTH} characters.")
+    return cleaned
+
+
 def _run_new_via_app_server(
     codex_exe: Path,
     codex_home: Path,
@@ -2007,6 +2020,7 @@ def _run_new_via_app_server(
     sandbox: str,
     model: str | None,
     timeout_sec: float,
+    title: str | None = None,
 ) -> tuple[int, dict]:
     env = os.environ.copy()
     env["CODEX_HOME"] = str(codex_home)
@@ -2135,6 +2149,8 @@ def _run_new_via_app_server(
     protocol_error: str | None = None
     interrupt_status = "not_attempted"
     unsubscribe_status = "not_attempted"
+    title_applied: bool | None = None
+    title_error: str | None = None
 
     def _agent_reply(item: object) -> str | None:
         if isinstance(item, dict) and item.get("type") in ("agentMessage", "agent_message"):
@@ -2277,6 +2293,18 @@ def _run_new_via_app_server(
         early_notifications.clear()
         while terminal is None:
             _accept_notification(_receive(deadline), deadline)
+        if title and thread_id and terminal == "completed" and proc.poll() is None and not stream_closed:
+            name_until = (
+                None if deadline is None
+                else max(min(deadline, time.monotonic() + 3.0), time.monotonic() + 2.0)
+            )
+            try:
+                _request(6, "thread/name/set", {"threadId": thread_id, "name": title}, name_until)
+                title_applied = True
+            except (TimeoutError, _AppServerRpcError, EOFError, OSError, RuntimeError, ValueError) as exc:
+                title_applied = False
+                title_error = str(exc)
+                diagnostics.append(title_error)
     except TimeoutError:
         timed_out = True
     except _AppServerRpcError as exc:
@@ -2364,6 +2392,8 @@ def _run_new_via_app_server(
         warnings.append("Writer lock release could not be verified. A remaining pathname may be stale.")
     if unsubscribe_status not in ("unsubscribed", "notSubscribed", "notLoaded", "not_attempted"):
         warnings.append(f"App Server unsubscribe status: {unsubscribe_status}.")
+    if title and title_applied is False:
+        warnings.append(f"Thread title could not be applied: {title_error or 'unknown error'}.")
     stderr_text = bytes(stderr_tail).decode("utf-8", errors="replace")
     error = protocol_error
     if timed_out:
@@ -2397,6 +2427,9 @@ def _run_new_via_app_server(
         "_fallback_eligible": fallback_eligible and process_exited,
         "turn_completed": terminal == "completed",
         "turn_status": terminal,
+        "title": title,
+        "title_applied": title_applied,
+        "title_error": title_error,
         "reply": last_agent_message,
         "diagnostics": list(diagnostics),
         "warning": " ".join(warnings) or None,
@@ -2422,6 +2455,14 @@ def cmd_new(args: argparse.Namespace) -> int:
             }
         )
         return 2
+
+    title: str | None = None
+    if getattr(args, "title", None) is not None:
+        try:
+            title = _normalize_thread_title(args.title)
+        except ValueError as exc:
+            _emit_json({"status": "error", "error": str(exc)})
+            return 2
 
     if args.message_file:
         try:
@@ -2469,6 +2510,7 @@ def cmd_new(args: argparse.Namespace) -> int:
                 sandbox=args.sandbox,
                 model=args.model,
                 timeout_sec=args.timeout,
+                title=title,
             )
             fallback_eligible = payload.pop("_fallback_eligible", False)
             if backend_choice != "auto" or not fallback_eligible:
@@ -2538,6 +2580,9 @@ def cmd_new(args: argparse.Namespace) -> int:
                 "cwd": str(work_dir),
                 **_new_thread_details(sessions_dir, codex_home, tid),
                 "turn_completed": terminal == "completed",
+                "title": title,
+                "title_applied": False if title else None,
+                "title_error": "Thread renaming requires the app-server backend." if title else None,
                 "reply": partial_reply,
                 "diagnostics": diagnostics,
                 "error": f"codex exec timed out after {args.timeout}s",
@@ -2588,6 +2633,9 @@ def cmd_new(args: argparse.Namespace) -> int:
             "cwd": str(work_dir),
             **details,
             "turn_completed": terminal == "completed",
+            "title": title,
+            "title_applied": False if title else None,
+            "title_error": "Thread renaming requires the app-server backend." if title else None,
             "reply": last_agent_message,
             "diagnostics": diagnostics,
             "warning": warning,
@@ -2597,6 +2645,268 @@ def cmd_new(args: argparse.Namespace) -> int:
         }
     )
     return 0 if status == "completed" else (proc.returncode or 1)
+
+
+def _run_rename_via_app_server(
+    codex_exe: Path,
+    codex_home: Path,
+    thread_id: str,
+    title: str,
+    timeout_sec: float,
+) -> tuple[int, dict]:
+    env = os.environ.copy()
+    env["CODEX_HOME"] = str(codex_home)
+    base = {
+        "thread_id": thread_id,
+        "title": title,
+        "codex_exe": str(codex_exe),
+        "codex_home": str(codex_home),
+    }
+    deadline = time.monotonic() + timeout_sec if timeout_sec > 0 else None
+    try:
+        proc = subprocess.Popen(
+            [str(codex_exe), "app-server", "--listen", "stdio://"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+    except OSError as exc:
+        return 2, {
+            **base,
+            "status": "error",
+            "renamed": False,
+            "process_exited": None,
+            "error": str(exc),
+        }
+
+    incoming = queue_mod.Queue(maxsize=64)
+    outgoing = queue_mod.Queue()
+    stop_reading = threading.Event()
+    stderr_tail = bytearray()
+
+    def _close_pipe(pipe) -> None:
+        if pipe is not None:
+            try:
+                pipe.close()
+            except (OSError, ValueError, AttributeError):
+                pass
+
+    def _enqueue_frame(frame) -> None:
+        while not stop_reading.is_set():
+            try:
+                incoming.put(frame, timeout=0.1)
+                break
+            except queue_mod.Full:
+                continue
+
+    def _read_stdout() -> None:
+        try:
+            for raw in iter(proc.stdout.readline, b""):
+                if stop_reading.is_set():
+                    break
+                try:
+                    msg = json.loads(raw.decode("utf-8"))
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(msg, dict) and "id" in msg:
+                    _enqueue_frame(msg)
+        except (OSError, ValueError):
+            pass
+        finally:
+            _close_pipe(proc.stdout)
+            _enqueue_frame(None)
+
+    def _read_stderr() -> None:
+        try:
+            for chunk in iter(lambda: proc.stderr.read(4096), b""):
+                stderr_tail.extend(chunk)
+                del stderr_tail[:-4096]
+        except (OSError, ValueError):
+            pass
+        finally:
+            _close_pipe(proc.stderr)
+
+    def _write_stdin() -> None:
+        try:
+            while True:
+                request = outgoing.get()
+                if request is None:
+                    break
+                data, sent = request
+                try:
+                    proc.stdin.write(data)
+                    proc.stdin.flush()
+                except (OSError, ValueError) as exc:
+                    sent.put(exc)
+                    break
+                sent.put(None)
+        finally:
+            _close_pipe(proc.stdin)
+
+    def _get(channel, until):
+        if until is None:
+            return channel.get()
+        remaining = until - time.monotonic()
+        while remaining > 0:
+            try:
+                return channel.get(timeout=min(remaining, threading.TIMEOUT_MAX))
+            except queue_mod.Empty:
+                remaining = until - time.monotonic()
+        raise TimeoutError("App Server deadline expired")
+
+    def _send_rpc(payload: dict, until: float | None) -> None:
+        if until is not None and time.monotonic() >= until:
+            raise TimeoutError("App Server deadline expired")
+        sent = queue_mod.Queue(maxsize=1)
+        outgoing.put(((json.dumps(payload, ensure_ascii=True) + "\n").encode("utf-8"), sent))
+        failure = _get(sent, until)
+        if failure is not None:
+            raise RuntimeError(f"App Server stdin failed: {failure}") from failure
+
+    def _request(request_id: int, method: str, params: dict, until: float | None) -> dict:
+        _send_rpc({"id": request_id, "method": method, "params": params}, until)
+        while True:
+            msg = _get(incoming, until)
+            if msg is None:
+                raise EOFError(f"Codex App Server closed stdout while waiting for {method}")
+            if "method" in msg:
+                # Decline unexpected server requests without blocking rename.
+                if "id" in msg:
+                    _send_rpc({
+                        "id": msg["id"],
+                        "error": {"code": -32601, "message": f"Unsupported server request: {msg.get('method')}"},
+                    }, until)
+                continue
+            if msg.get("id") != request_id:
+                continue
+            if "error" in msg and msg["error"] is not None:
+                raise _AppServerRpcError(method, msg["error"])
+            result = msg.get("result")
+            return result if isinstance(result, dict) else {}
+
+    renamed = False
+    timed_out = False
+    error: str | None = None
+    workers = [
+        threading.Thread(target=reader, daemon=True)
+        for reader in (_read_stdout, _read_stderr, _write_stdin)
+    ]
+    started = []
+    try:
+        for worker in workers:
+            worker.start()
+            started.append(worker)
+        _request(1, "initialize", {
+            "clientInfo": {"name": "codex-bridge", "title": "Codex Bridge", "version": "1.0.0"},
+        }, deadline)
+        _send_rpc({"method": "initialized", "params": {}}, deadline)
+        # Call thread/name/set directly without thread/resume so we never acquire the thread writer lock.
+        _request(2, "thread/name/set", {"threadId": thread_id, "name": title}, deadline)
+        renamed = True
+    except TimeoutError:
+        timed_out = True
+    except (_AppServerRpcError, EOFError, OSError, RuntimeError, ValueError) as exc:
+        error = str(exc)
+    finally:
+        if workers[-1] in started:
+            outgoing.put(None)
+        else:
+            _close_pipe(proc.stdin)
+        for action, wait in ((None, 1.0), (proc.terminate, 0.5), (proc.kill, 1.0)):
+            if action and proc.poll() is not None:
+                break
+            try:
+                if action:
+                    action()
+                proc.wait(timeout=wait)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+            except OSError:
+                break
+        stop_reading.set()
+        for worker in started:
+            worker.join(0.2)
+        for worker, pipe in zip(workers[:2], (proc.stdout, proc.stderr)):
+            if worker not in started:
+                _close_pipe(pipe)
+
+    process_exited = proc.poll() is not None
+    stderr_text = bytes(stderr_tail).decode("utf-8", errors="replace")
+    if timed_out:
+        return 1, {
+            **base,
+            "status": "timeout",
+            "renamed": False,
+            "process_exited": process_exited,
+            "error": f"Codex App Server timed out after {timeout_sec}s while renaming thread.",
+            "stderr_tail": stderr_text[-1000:],
+            "returncode": proc.returncode,
+        }
+    if error is not None or not renamed:
+        return 1, {
+            **base,
+            "status": "error",
+            "renamed": False,
+            "process_exited": process_exited,
+            "error": error or stderr_text.strip() or f"thread/name/set failed (process code: {proc.returncode})",
+            "stderr_tail": stderr_text[-1000:],
+            "returncode": proc.returncode,
+        }
+    return 0, {
+        **base,
+        "status": "renamed",
+        "renamed": True,
+        "process_exited": process_exited,
+        "error": None,
+        "stderr_tail": stderr_text[-1000:],
+        "returncode": proc.returncode,
+    }
+
+
+def cmd_rename(args: argparse.Namespace) -> int:
+    codex_home = Path(_expand_and_clean_path(args.codex_home))
+    thread_id = args.thread.strip()
+    if not thread_id:
+        _emit_json({"status": "error", "renamed": False, "error": "Thread ID must not be empty."})
+        return 2
+    try:
+        title = _normalize_thread_title(args.title)
+    except ValueError as exc:
+        _emit_json({"status": "error", "thread_id": thread_id, "renamed": False, "error": str(exc)})
+        return 2
+
+    codex_exe = find_codex_exe(args.codex_bin)
+    if codex_exe is None:
+        _emit_json({
+            "status": "error",
+            "thread_id": thread_id,
+            "title": title,
+            "renamed": False,
+            "error": "No codex executable found. Set CODEX_BIN or install Codex Desktop/CLI.",
+        })
+        return 2
+    if not _supports_app_server_stdio(codex_exe):
+        _emit_json({
+            "status": "error",
+            "thread_id": thread_id,
+            "title": title,
+            "renamed": False,
+            "codex_exe": str(codex_exe),
+            "error": f"Codex executable does not support `app-server --listen`: {codex_exe}",
+        })
+        return 2
+
+    rc, payload = _run_rename_via_app_server(
+        codex_exe=codex_exe,
+        codex_home=codex_home,
+        thread_id=thread_id,
+        title=title,
+        timeout_sec=args.timeout,
+    )
+    _emit_json(payload)
+    return rc
 
 
 def _sync_message(raw_line: bytes) -> dict | None:
@@ -2928,6 +3238,14 @@ def cmd_find(args: argparse.Namespace) -> int:
 
 
 def _prepare_queue(args: argparse.Namespace) -> list[str]:
+    title: str | None = None
+    if getattr(args, "title", None) is not None:
+        try:
+            title = _normalize_thread_title(args.title)
+        except ValueError as exc:
+            _emit_json({"status": "error", "error": str(exc)})
+            return 2
+
     if args.message_file:
         try:
             message = Path(_expand_and_clean_path(args.message_file)).read_text(encoding="utf-8-sig")
@@ -3330,6 +3648,7 @@ def build_parser() -> argparse.ArgumentParser:
         "new", help="Start a new local Codex thread (under a project or as a Recent chat)"
     )
     p_new.add_argument("--cwd", default=None, help="Project path (omit for Recent projectless chat)")
+    p_new.add_argument("--title", default=None, help="Concise thread title to set via thread/name/set")
     p_new.add_argument("--prompt", default=None)
     p_new.add_argument("--message-file", default=None)
     p_new.add_argument(
@@ -3349,6 +3668,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_new.add_argument("--sessions-dir", default=None)
     p_new.add_argument("--codex-bin", default=None)
     p_new.set_defaults(func=cmd_new)
+
+    p_rename = sub.add_parser(
+        "rename", help="Rename an existing local Codex thread via thread/name/set without taking a writer lock"
+    )
+    p_rename.add_argument("--thread", required=True, help="Target thread UUID")
+    p_rename.add_argument("--title", required=True, help="Concise thread title (1-200 characters)")
+    p_rename.add_argument("--timeout", type=_finite_duration, default=15.0)
+    p_rename.add_argument("--codex-home", default=str(default_codex_home()))
+    p_rename.add_argument("--codex-bin", default=None)
+    p_rename.set_defaults(func=cmd_rename)
 
     p_sync = sub.add_parser(
         "sync", help="Read newly appended user/assistant messages with exact byte-cursor commits"

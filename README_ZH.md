@@ -4,7 +4,7 @@
 
 让本机 Codex 加入 Coding Agent 的工作，**你随时可以在 Codex App 里直接插话**。同一份技能适用于 Antigravity、Claude Code、Pi、OpenCode，以及支持 Agent Skills 或本地 Shell 的其他 Agent。支持 Windows、macOS 和 Linux，需要 Python 3.9 或更新版本，脚本只使用 Python 标准库。
 
-`new` 默认通过短生命周期的 `codex app-server --listen stdio://` 创建交互源为 `source: "vscode"` 的线程，符合 Codex App 侧边栏的默认显示条件。桥接器会显式调用 `thread/unsubscribe` 并退出该服务，让 App 能接管线程写锁。可通过 `writer_lock_released` 核实释放状态。线程具体出现在哪里取决于 App 的账户、项目筛选和本地历史状态。
+`new` 默认通过短生命周期的 `codex app-server --listen stdio://` 创建交互源为 `source: "vscode"` 的线程，符合 Codex App 侧边栏的默认显示条件；传入 `--title` 时会顺带通过官方 `thread/name/set` 写入简洁的电报式标题，随后显式调用 `thread/unsubscribe` 并退出该服务，让 App 能接管线程写锁。可通过 `writer_lock_released` 核实释放状态。线程具体出现在哪里取决于 App 的账户、项目筛选和本地历史状态。
 
 后续请求通过 `codex queue` 交给 Codex App，由它在已加载的线程中消费。你可以实时关注进展，并在同一个线程里直接补充要求、纠偏或提问。`sync` 使用的同步游标独立于 `watch` 和 `send` 的监听位置。Agent 下次投递前会从本地 rollout 读取这段时间的人工发言和 Codex 回复，继续沿用同一个 Thread ID。
 
@@ -244,7 +244,8 @@ flowchart LR
 | `doctor` | 报告 Codex 可执行文件、队列和 App Server 能力及原生监听后端。 |
 | `projects --match PATH` | 列出 Desktop 项目并定位匹配当前工作区的项目。 |
 | `open-project --path PATH` | 请求 Codex Desktop 注册项目。按返回状态区分已确认注册、已提交启动请求和桌面不可用。 |
-| `new [--cwd PATH] --message-file FILE` | 创建符合默认显示条件的交互线程并发起首轮。省略工作目录可请求最近聊天。 |
+| `new [--cwd PATH] [--title TITLE] --message-file FILE` | 创建符合默认显示条件的交互线程并可自动通过 `thread/name/set` 命名标题，发起首轮对话。省略 `--cwd` 可请求最近聊天。 |
+| `rename --thread ID --title TITLE` | 通过官方 `thread/name/set` 重命名已有本机线程，不抢占 Codex App 写锁。 |
 | `list --limit 8` | 列出近期本机线程，包括可发现的压缩历史。 |
 | `find --thread ID` | 定位线程 rollout，可读时返回同步游标。 |
 | `sync --thread ID --cursor-file FILE` | 读取新记录的消息，返回下一页应使用的同步游标。 |

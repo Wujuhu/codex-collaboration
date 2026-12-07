@@ -1741,6 +1741,292 @@ class CodexBridgeRegressionTests(unittest.TestCase):
         self.assertTrue(opened["created_dir"])
         self.assertTrue(new_proj.is_dir())
 
+    def test_new_with_title_sets_thread_name_before_unsubscribe(self) -> None:
+        tid = "01a20000-0000-7000-8000-000000000070"
+        rollout = self.write_rollout(tid)
+        sent_requests: list[dict] = []
+
+        class FakeStdin:
+            def __init__(self, out_queue: list[bytes]) -> None:
+                self.out_queue = out_queue
+
+            def write(self, data: bytes) -> int:
+                msg = json.loads(data.decode("utf-8"))
+                sent_requests.append(msg)
+                method = msg.get("method")
+                req_id = msg.get("id")
+                if method == "initialize":
+                    self.out_queue.append(json.dumps({"id": req_id, "result": {}}).encode("utf-8") + b"\n")
+                elif method == "thread/start":
+                    self.out_queue.append(json.dumps({
+                        "id": req_id,
+                        "result": {"thread": {"id": tid, "source": "vscode", "path": str(rollout)}},
+                    }).encode("utf-8") + b"\n")
+                elif method == "turn/start":
+                    self.out_queue.append(json.dumps({"id": req_id, "result": {"turn": {"id": "turn-1"}}}).encode("utf-8") + b"\n")
+                    self.out_queue.append(json.dumps({
+                        "method": "item/completed",
+                        "params": {"threadId": tid, "turnId": "turn-1", "item": {"type": "agentMessage", "text": "ok"}},
+                    }).encode("utf-8") + b"\n")
+                    self.out_queue.append(json.dumps({
+                        "method": "turn/completed",
+                        "params": {"threadId": tid, "turn": {"id": "turn-1", "status": "completed"}},
+                    }).encode("utf-8") + b"\n")
+                elif method == "thread/name/set":
+                    self.out_queue.append(json.dumps({"id": req_id, "result": {}}).encode("utf-8") + b"\n")
+                elif method == "thread/unsubscribe":
+                    self.out_queue.append(json.dumps({"id": req_id, "result": {"status": "unsubscribed"}}).encode("utf-8") + b"\n")
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+            def close(self) -> None:
+                self.out_queue.append(b"")
+
+        class FakeStdout:
+            def __init__(self, out_queue: list[bytes]) -> None:
+                self.out_queue = out_queue
+
+            def readline(self) -> bytes:
+                deadline = cb.time.monotonic() + 2.0
+                while not self.out_queue and cb.time.monotonic() < deadline:
+                    cb.time.sleep(0.01)
+                return self.out_queue.pop(0) if self.out_queue else b""
+
+            def close(self) -> None:
+                pass
+
+        class FakeProc:
+            def __init__(self, *_a, **_kw) -> None:
+                self.out_queue: list[bytes] = []
+                self.stdin = FakeStdin(self.out_queue)
+                self.stdout = FakeStdout(self.out_queue)
+                self.stderr = io.BytesIO(b"")
+                self.returncode: int | None = None
+
+            def poll(self) -> int | None:
+                return self.returncode
+
+            def wait(self, timeout: float | None = None) -> int:
+                self.returncode = 0
+                return 0
+
+            def terminate(self) -> None:
+                self.returncode = 0
+
+            def kill(self) -> None:
+                self.returncode = -9
+
+        with mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
+             mock.patch.object(cb, "_supports_app_server_stdio", return_value=True), \
+             mock.patch.object(cb.subprocess, "Popen", side_effect=FakeProc):
+            rc, result = self.run_bridge(
+                "new", "--cwd", str(self.root), "--title", "  修复  登录超时\n重连 ", "--prompt", "check"
+            )
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["title"], "修复 登录超时 重连")
+        self.assertTrue(result["title_applied"])
+        self.assertIsNone(result["title_error"])
+        methods = [m.get("method") for m in sent_requests]
+        self.assertEqual(
+            methods,
+            ["initialize", "initialized", "thread/start", "turn/start", "thread/name/set", "thread/unsubscribe"],
+        )
+        self.assertEqual(sent_requests[4]["params"], {"threadId": tid, "name": "修复 登录超时 重连"})
+
+    def test_new_with_title_keeps_completed_status_if_rename_fails(self) -> None:
+        tid = "01a20000-0000-7000-8000-000000000071"
+        rollout = self.write_rollout(tid)
+
+        class FakeStdin:
+            def __init__(self, out_queue: list[bytes]) -> None:
+                self.out_queue = out_queue
+
+            def write(self, data: bytes) -> int:
+                msg = json.loads(data.decode("utf-8"))
+                method = msg.get("method")
+                req_id = msg.get("id")
+                if method == "initialize":
+                    self.out_queue.append(json.dumps({"id": req_id, "result": {}}).encode("utf-8") + b"\n")
+                elif method == "thread/start":
+                    self.out_queue.append(json.dumps({
+                        "id": req_id,
+                        "result": {"thread": {"id": tid, "source": "vscode", "path": str(rollout)}},
+                    }).encode("utf-8") + b"\n")
+                elif method == "turn/start":
+                    self.out_queue.append(json.dumps({"id": req_id, "result": {"turn": {"id": "turn-1"}}}).encode("utf-8") + b"\n")
+                    self.out_queue.append(json.dumps({
+                        "method": "item/completed",
+                        "params": {"threadId": tid, "turnId": "turn-1", "item": {"type": "agentMessage", "text": "done"}},
+                    }).encode("utf-8") + b"\n")
+                    self.out_queue.append(json.dumps({
+                        "method": "turn/completed",
+                        "params": {"threadId": tid, "turn": {"id": "turn-1", "status": "completed"}},
+                    }).encode("utf-8") + b"\n")
+                elif method == "thread/name/set":
+                    self.out_queue.append(json.dumps({
+                        "id": req_id, "error": {"code": -32600, "message": "rename rejected"}
+                    }).encode("utf-8") + b"\n")
+                elif method == "thread/unsubscribe":
+                    self.out_queue.append(json.dumps({"id": req_id, "result": {"status": "unsubscribed"}}).encode("utf-8") + b"\n")
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+            def close(self) -> None:
+                self.out_queue.append(b"")
+
+        class FakeStdout:
+            def __init__(self, out_queue: list[bytes]) -> None:
+                self.out_queue = out_queue
+
+            def readline(self) -> bytes:
+                deadline = cb.time.monotonic() + 2.0
+                while not self.out_queue and cb.time.monotonic() < deadline:
+                    cb.time.sleep(0.01)
+                return self.out_queue.pop(0) if self.out_queue else b""
+
+            def close(self) -> None:
+                pass
+
+        class FakeProc:
+            def __init__(self, *_a, **_kw) -> None:
+                self.out_queue: list[bytes] = []
+                self.stdin = FakeStdin(self.out_queue)
+                self.stdout = FakeStdout(self.out_queue)
+                self.stderr = io.BytesIO(b"")
+                self.returncode: int | None = None
+
+            def poll(self) -> int | None:
+                return self.returncode
+
+            def wait(self, timeout: float | None = None) -> int:
+                self.returncode = 0
+                return 0
+
+            def terminate(self) -> None:
+                self.returncode = 0
+
+            def kill(self) -> None:
+                self.returncode = -9
+
+        with mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
+             mock.patch.object(cb, "_supports_app_server_stdio", return_value=True), \
+             mock.patch.object(cb.subprocess, "Popen", side_effect=FakeProc):
+            rc, result = self.run_bridge("new", "--cwd", str(self.root), "--title", "迁移方案评审", "--prompt", "check")
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["reply"], "done")
+        self.assertEqual(result["title"], "迁移方案评审")
+        self.assertFalse(result["title_applied"])
+        self.assertIn("rename rejected", result["title_error"])
+        self.assertIn("Thread title could not be applied", result["warning"])
+
+    def test_new_rejects_blank_or_oversized_title_before_launching_process(self) -> None:
+        for bad_title in ("   \n\t ", "a" * (cb.MAX_THREAD_TITLE_LENGTH + 1)):
+            with self.subTest(title_len=len(bad_title)):
+                with mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
+                     mock.patch.object(cb.subprocess, "Popen") as popen, \
+                     mock.patch.object(cb.subprocess, "run") as proc_run:
+                    rc, result = self.run_bridge("new", "--cwd", str(self.root), "--title", bad_title, "--prompt", "hi")
+                self.assertEqual(rc, 2)
+                self.assertEqual(result["status"], "error")
+                popen.assert_not_called()
+                proc_run.assert_not_called()
+
+    def test_rename_sets_thread_name_without_thread_resume_and_handles_errors(self) -> None:
+        tid = "01a20000-0000-7000-8000-000000000072"
+        sent_requests: list[dict] = []
+        fail_rpc = False
+
+        class FakeStdin:
+            def __init__(self, out_queue: list[bytes]) -> None:
+                self.out_queue = out_queue
+
+            def write(self, data: bytes) -> int:
+                msg = json.loads(data.decode("utf-8"))
+                sent_requests.append(msg)
+                method = msg.get("method")
+                req_id = msg.get("id")
+                if method == "initialize":
+                    self.out_queue.append(json.dumps({"id": req_id, "result": {}}).encode("utf-8") + b"\n")
+                elif method == "thread/name/set":
+                    if fail_rpc:
+                        self.out_queue.append(json.dumps({
+                            "id": req_id, "error": {"code": -32600, "message": f"no rollout found for thread id {tid}"}
+                        }).encode("utf-8") + b"\n")
+                    else:
+                        self.out_queue.append(json.dumps({"id": req_id, "result": {}}).encode("utf-8") + b"\n")
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+            def close(self) -> None:
+                self.out_queue.append(b"")
+
+        class FakeStdout:
+            def __init__(self, out_queue: list[bytes]) -> None:
+                self.out_queue = out_queue
+
+            def readline(self) -> bytes:
+                deadline = cb.time.monotonic() + 2.0
+                while not self.out_queue and cb.time.monotonic() < deadline:
+                    cb.time.sleep(0.01)
+                return self.out_queue.pop(0) if self.out_queue else b""
+
+            def close(self) -> None:
+                pass
+
+        class FakeProc:
+            def __init__(self, *_a, **_kw) -> None:
+                self.out_queue: list[bytes] = []
+                self.stdin = FakeStdin(self.out_queue)
+                self.stdout = FakeStdout(self.out_queue)
+                self.stderr = io.BytesIO(b"")
+                self.returncode: int | None = None
+
+            def poll(self) -> int | None:
+                return self.returncode
+
+            def wait(self, timeout: float | None = None) -> int:
+                self.returncode = 0
+                return 0
+
+            def terminate(self) -> None:
+                self.returncode = 0
+
+            def kill(self) -> None:
+                self.returncode = -9
+
+        with mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
+             mock.patch.object(cb, "_supports_app_server_stdio", return_value=True), \
+             mock.patch.object(cb.subprocess, "Popen", side_effect=FakeProc):
+            rc_blank, res_blank = self.run_bridge("rename", "--thread", tid, "--title", "   ")
+            self.assertEqual(rc_blank, 2)
+            self.assertFalse(res_blank["renamed"])
+
+            rc_ok, res_ok = self.run_bridge("rename", "--thread", tid, "--title", "排查 Redis 连接池泄漏")
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(res_ok["status"], "renamed")
+            self.assertTrue(res_ok["renamed"])
+            self.assertEqual(res_ok["title"], "排查 Redis 连接池泄漏")
+            methods = [m.get("method") for m in sent_requests]
+            self.assertEqual(methods, ["initialize", "initialized", "thread/name/set"])
+            self.assertNotIn("thread/resume", methods)
+
+            fail_rpc = True
+            rc_err, res_err = self.run_bridge("rename", "--thread", tid, "--title", "无效线程")
+            self.assertEqual(rc_err, 1)
+            self.assertEqual(res_err["status"], "error")
+            self.assertFalse(res_err["renamed"])
+            self.assertIn("no rollout found", res_err["error"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -4,7 +4,7 @@
 
 Bring local Codex into a coding agent’s work and **step in directly from Codex App whenever you need to**. The same skill works with Antigravity, Claude Code, Pi, OpenCode, and other local agents with Agent Skills or a shell. It supports Windows, macOS, and Linux with Python 3.9+ and uses only the Python standard library.
 
-By default, `new` starts a short-lived `codex app-server --listen stdio://` to create an interactive `source: "vscode"` thread eligible for the default Codex App sidebar. The bridge calls `thread/unsubscribe` and exits the server so the app can take over the thread writer lock. Use `writer_lock_released` to distinguish a confirmed release from an unverified one. The app’s account, project filters, and local history determine exactly where the thread appears.
+By default, `new` starts a short-lived `codex app-server --listen stdio://` to create an interactive `source: "vscode"` thread eligible for the default Codex App sidebar, automatically sets a concise telegraphic thread title via `thread/name/set` when `--title` is provided, calls `thread/unsubscribe`, and exits the server so the app can take over the thread writer lock. Use `writer_lock_released` to distinguish a confirmed release from an unverified one. The app’s account, project filters, and local history determine exactly where the thread appears.
 
 Follow-up requests go through `codex queue` for Codex App to consume in the loaded thread. You can watch them run and type a correction, constraint, or question in that same thread. The synchronization cursor used by `sync` stays separate from the listener position used by `watch` and `send`. Before sending the next request, the agent reads the intervening user messages and Codex replies from the local rollout, so the conversation continues on the same Thread ID.
 
@@ -244,7 +244,8 @@ Run the following subcommands with `python path/to/codex_bridge.py`, or `python3
 | `doctor` | Report the selected Codex binary, queue and App Server capabilities, and native watcher. |
 | `projects --match PATH` | List Desktop projects and identify the matching workspace. |
 | `open-project --path PATH` | Request project registration via Codex Desktop. Read the returned status to distinguish confirmed registration, a submitted launch, and an unavailable desktop. |
-| `new [--cwd PATH] --message-file FILE` | Create an eligible interactive thread and start its first turn. Omit the workspace to request Recent. |
+| `new [--cwd PATH] [--title TITLE] --message-file FILE` | Create an eligible interactive thread, optionally set a concise sidebar title via `thread/name/set`, and start its first turn. Omit `--cwd` to request Recent. |
+| `rename --thread ID --title TITLE` | Rename an existing local Codex thread via `thread/name/set` without acquiring its writer lock. |
 | `list --limit 8` | List recent local threads and report compressed entries where available. |
 | `find --thread ID` | Resolve a thread’s rollout and return its synchronization cursor when readable. |
 | `sync --thread ID --cursor-file FILE` | Read newly recorded messages and return the next synchronization cursor. |
