@@ -2188,6 +2188,19 @@ class CodexBridgeRegressionTests(unittest.TestCase):
                 elif method == "thread/name/set":
                     if mode == "malformed":
                         self.out_queue.append(json.dumps({"id": req_id}).encode("utf-8") + b"\n")
+                    elif mode == "both_result_and_null_error":
+                        self.out_queue.append(
+                            json.dumps({"id": req_id, "result": {}, "error": None}).encode("utf-8") + b"\n"
+                        )
+                    elif mode == "float_id_then_eof":
+                        self.out_queue.append(
+                            json.dumps({"id": float(req_id), "result": {}}).encode("utf-8") + b"\n"
+                        )
+                        self.out_queue.append(b"")
+                    elif mode == "rpc_error":
+                        self.out_queue.append(
+                            json.dumps({"id": req_id, "error": {"code": -32000, "message": "rejected"}}).encode("utf-8") + b"\n"
+                        )
                     else:
                         self.out_queue.append(b"")
                 return len(data)
@@ -2235,31 +2248,54 @@ class CodexBridgeRegressionTests(unittest.TestCase):
         with mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
              mock.patch.object(cb, "_supports_app_server_stdio", return_value=True), \
              mock.patch.object(cb.subprocess, "Popen", side_effect=FakeProc):
-            rc_bad, res_bad = self.run_bridge("rename", "--thread", tid, "--title", "畸形回执")
-            self.assertEqual(rc_bad, 1)
-            self.assertEqual(res_bad["status"], "error")
-            self.assertFalse(res_bad["renamed"])
+            for uncertain_mode in ("malformed", "both_result_and_null_error", "float_id_then_eof", "eof"):
+                mode = uncertain_mode
+                rc_u, res_u = self.run_bridge("rename", "--thread", tid, "--title", "写入后未确认")
+                self.assertEqual(rc_u, 1, uncertain_mode)
+                self.assertEqual(res_u["status"], "uncertain", uncertain_mode)
+                self.assertIsNone(res_u["renamed"], uncertain_mode)
 
-            mode = "eof"
-            rc_eof, res_eof = self.run_bridge("rename", "--thread", tid, "--title", "断流未知")
-            self.assertEqual(rc_eof, 1)
-            self.assertEqual(res_eof["status"], "uncertain")
-            self.assertIsNone(res_eof["renamed"])
+            mode = "rpc_error"
+            rc_err, res_err = self.run_bridge("rename", "--thread", tid, "--title", "明确拒绝")
+            self.assertEqual(rc_err, 1)
+            self.assertEqual(res_err["status"], "error")
+            self.assertFalse(res_err["renamed"])
 
     def test_status_diagnoses_completed_in_progress_queued_and_unknown_deliveries(self) -> None:
         tid = "01a20000-0000-7000-8000-000000000077"
         tag = "diag-turn"
         rollout = self.write_rollout(tid)
 
-        # 1. Queued (detected via optional thread/queue/list probe)
+        # 1. Queued (detected via official thread/queue/list data[].input with experimentalApi)
+        seen_experimental: list[bool] = []
+
+        def fake_queue_probe(_exe, _home, calls, timeout_sec=10.0, *, experimental_api=False):
+            seen_experimental.append(experimental_api)
+            params = calls[0][1]
+            if params.get("cursor") is None:
+                return {
+                    "thread/queue/list": {
+                        "data": [{"id": "q-other", "input": [{"type": "text", "text": "unrelated"}]}],
+                        "nextCursor": "page-2",
+                    }
+                }
+            return {
+                "thread/queue/list": {
+                    "data": [{
+                        "id": "q-123",
+                        "input": [{"type": "text", "text": f"[codex-bridge-turn:{tag}]\nhi"}],
+                    }],
+                    "nextCursor": None,
+                }
+            }
+
         with mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
-             mock.patch.object(cb, "_call_app_server_readonly", return_value={
-                 "thread/queue/list": {"items": [{"id": "q-123", "message": f"[codex-bridge-turn:{tag}]\nhi"}]}
-             }):
+             mock.patch.object(cb, "_call_app_server_readonly", side_effect=fake_queue_probe):
             rc_q, res_q = self.run_bridge("status", "--thread", tid, "--tag", tag, "--queue-id", "q-123")
         self.assertEqual(rc_q, 0)
         self.assertEqual(res_q["status"], "queued")
         self.assertTrue(res_q["queue_entry_found"])
+        self.assertEqual(seen_experimental, [True, True])
 
         # 2. Pending or unknown when queue probe is unsupported
         with mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
@@ -2269,9 +2305,12 @@ class CodexBridgeRegressionTests(unittest.TestCase):
         self.assertEqual(res_u["status"], "pending_or_unknown")
         self.assertEqual(res_u["queue_probe"], "unsupported")
 
-        # 3. In progress once the tagged turn starts
+        # 3. In progress once the tagged turn starts (also verify non-zero --cursor-file works without offset conflict)
+        _, found = self.run_bridge("find", "--thread", tid)
+        cursor_file = self.root / "status_cursor.json"
+        cursor_file.write_text(json.dumps(found["cursor"]), encoding="utf-8")
         _append(rollout, _event("task_started", turn_id="t-diag"), _message("user", f"[codex-bridge-turn:{tag}]\ncheck"))
-        rc_p, res_p = self.run_bridge("status", "--thread", tid, "--tag", tag)
+        rc_p, res_p = self.run_bridge("status", "--thread", tid, "--tag", tag, "--cursor-file", str(cursor_file))
         self.assertEqual(rc_p, 0)
         self.assertEqual(res_p["status"], "in_progress")
         self.assertTrue(res_p["target_seen"])
@@ -2279,10 +2318,391 @@ class CodexBridgeRegressionTests(unittest.TestCase):
 
         # 4. Completed once task_complete arrives
         _append(rollout, _event("task_complete", turn_id="t-diag", last_agent_message="all clear"))
-        rc_c, res_c = self.run_bridge("status", "--thread", tid, "--tag", tag)
+        rc_c, res_c = self.run_bridge("status", "--thread", tid, "--tag", tag, "--cursor-file", str(cursor_file))
         self.assertEqual(rc_c, 0)
         self.assertEqual(res_c["status"], "completed")
         self.assertEqual(res_c["reply"], "all clear")
+
+    def test_status_unfiltered_reports_latest_turn_and_queue_id_only_checks_queue(self) -> None:
+        tid = "01a20000-0000-7000-8000-000000000081"
+        rollout = self.write_rollout(
+            tid,
+            _event("task_started", turn_id="t-1"),
+            _message("user", "first"),
+            _event("turn_aborted", turn_id="t-1", reason="interrupted"),
+            _event("task_started", turn_id="t-2"),
+            _message("user", "second"),
+            _event("task_complete", turn_id="t-2", last_agent_message="done turn 2"),
+        )
+        rc_latest, latest = self.run_bridge("status", "--thread", tid)
+        self.assertEqual(rc_latest, 0)
+        self.assertEqual(latest["status"], "completed")
+        self.assertEqual(latest["turn_id"], "t-2")
+        self.assertEqual(latest["reply"], "done turn 2")
+
+        # Queue-id-only lookup must not misread an unrelated rollout turn and works without plain rollout too.
+        with mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
+             mock.patch.object(cb, "_call_app_server_readonly", return_value={
+                 "thread/queue/list": {"data": [{"id": "q-only-9", "input": "queued prompt"}]}
+             }):
+            rc_qonly, qonly = self.run_bridge("status", "--thread", "01a20000-0000-7000-8000-000000000099", "--queue-id", "q-only-9")
+        self.assertEqual(rc_qonly, 0)
+        self.assertEqual(qonly["status"], "queued")
+        self.assertTrue(qonly["queue_entry_found"])
+
+        # A third started turn after t-2 switches unfiltered status to in_progress.
+        _append(rollout, _event("task_started", turn_id="t-3"), _message("user", "third"))
+        rc_prog, prog = self.run_bridge("status", "--thread", tid)
+        self.assertEqual(rc_prog, 0)
+        self.assertEqual(prog["status"], "in_progress")
+        self.assertEqual(prog["turn_id"], "t-3")
+
+    def test_send_blocks_same_length_replace_compressed_gap_middle_shard_and_over_64_human(self) -> None:
+        # Case A: Same-length replacement between initial check and watcher ready callback
+        tid_a = "01a20000-0000-7000-8000-000000000082"
+        rollout_a = self.write_rollout(tid_a, _message("user", "AAAA"), _message("assistant", "BBBB"))
+        _, found_a = self.run_bridge("find", "--thread", tid_a)
+        cursor_a = self.root / "cursor_a.json"
+        cursor_a.write_text(json.dumps(found_a["cursor"]), encoding="utf-8")
+
+        def fake_watch_replace(*, thread_id, path, offset, timeout_sec, sessions_dir, correlation_id=None, resume_state=None, on_ready=None):
+            # Replace rollout with identical byte length before on_ready runs
+            orig = path.read_bytes()
+            replaced = orig.replace(b"AAAA", b"ZZZZ")
+            self.assertEqual(len(orig), len(replaced))
+            path.write_bytes(replaced)
+            parser = cb.IncrementalParser(thread_id, path, offset, correlation_id, resume_state=resume_state)
+            gaps: list[dict] = []
+            _, blocked = cb._advance_watch(parser, sessions_dir, gaps)
+            assert on_ready is not None
+            self.assertFalse(on_ready(parser, None, blocked))
+            return {**cb._watch_timeout(parser, gaps, blocked), "status": "cancelled"}
+
+        with mock.patch.object(cb, "_prepare_queue", return_value=["codex", "queue"]), \
+             mock.patch.object(cb, "_run_queue") as run_queue_a, \
+             mock.patch.object(cb, "watch_rollout_windows", side_effect=fake_watch_replace), \
+             mock.patch.object(cb, "watch_rollout_kqueue", side_effect=fake_watch_replace), \
+             mock.patch.object(cb, "watch_rollout_inotify", side_effect=fake_watch_replace):
+            rc_a, res_a = self.run_bridge("send", "--thread", tid_a, "--cursor-file", str(cursor_a), "--message", "next")
+        self.assertEqual(rc_a, 2)
+        self.assertEqual(res_a["status"], "resync_required")
+        self.assertEqual(res_a["reason"], "rollout_gap")
+        self.assertFalse(res_a["enqueued"])
+        run_queue_a.assert_not_called()
+
+        # Case B: Compressed shard between cursor shard and newer readable shard
+        tid_b = "01a20000-0000-7000-8000-000000000083"
+        meta_b = {"type": "session_meta", "payload": {"id": tid_b, "cwd": str(self.root), "source": "vscode"}}
+        s1 = self.sessions / f"rollout-2026-12-06T10-00-00-{tid_b}.jsonl"
+        s2_zst = self.sessions / f"rollout-2026-12-06T11-00-00-{tid_b}.jsonl.zst"
+        s3 = self.sessions / f"rollout-2026-12-06T12-00-00-{tid_b}.jsonl"
+        s1.write_bytes(_jsonl(meta_b, _message("user", "start")))
+        _, found_b = self.run_bridge("find", "--thread", tid_b)
+        cursor_b = self.root / "cursor_b.json"
+        cursor_b.write_text(json.dumps(found_b["cursor"]), encoding="utf-8")
+        s2_zst.write_bytes(b"zstd-gap")
+        s3.write_bytes(_jsonl(meta_b, _message("assistant", "later")))
+
+        with mock.patch.object(cb, "_prepare_queue", return_value=["codex", "queue"]), \
+             mock.patch.object(cb, "_run_queue") as run_queue_b:
+            rc_b, res_b = self.run_bridge("send", "--thread", tid_b, "--cursor-file", str(cursor_b), "--message", "next", "--timeout", "1")
+        self.assertEqual(rc_b, 2)
+        self.assertEqual(res_b["status"], "resync_required")
+        self.assertEqual(res_b["reason"], "rollout_gap")
+        self.assertFalse(res_b["enqueued"])
+        run_queue_b.assert_not_called()
+
+        # Case C: Unseen human message only in the middle shard of a 3-shard chain
+        tid_c = "01a20000-0000-7000-8000-000000000084"
+        meta_c = {"type": "session_meta", "payload": {"id": tid_c, "cwd": str(self.root), "source": "vscode"}}
+        c1 = self.sessions / f"rollout-2026-12-06T10-00-00-{tid_c}.jsonl"
+        c2 = self.sessions / f"rollout-2026-12-06T11-00-00-{tid_c}.jsonl"
+        c3 = self.sessions / f"rollout-2026-12-06T12-00-00-{tid_c}.jsonl"
+        c1.write_bytes(_jsonl(meta_c, _message("user", "init")))
+        _, found_c = self.run_bridge("find", "--thread", tid_c)
+        cursor_c = self.root / "cursor_c.json"
+        cursor_c.write_text(json.dumps(found_c["cursor"]), encoding="utf-8")
+        c2.write_bytes(_jsonl(meta_c, _message("user", "human note in middle shard")))
+        c3.write_bytes(_jsonl(meta_c, _message("assistant", "codex reply in third shard")))
+
+        with mock.patch.object(cb, "_prepare_queue", return_value=["codex", "queue"]), \
+             mock.patch.object(cb, "_run_queue") as run_queue_c:
+            rc_c, res_c = self.run_bridge("send", "--thread", tid_c, "--cursor-file", str(cursor_c), "--message", "next", "--timeout", "1")
+        self.assertEqual(rc_c, 2)
+        self.assertEqual(res_c["status"], "resync_required")
+        self.assertEqual(res_c["reason"], "unseen_human_messages")
+        self.assertEqual(res_c["unseen_human_messages"], 1)
+        self.assertFalse(res_c["enqueued"])
+        run_queue_c.assert_not_called()
+
+        # Case D: Unseen human message after more than 64 bridge/assistant messages
+        tid_d = "01a20000-0000-7000-8000-000000000085"
+        rollout_d = self.write_rollout(tid_d, _message("user", "seed"))
+        _, found_d = self.run_bridge("find", "--thread", tid_d)
+        cursor_d = self.root / "cursor_d.json"
+        cursor_d.write_text(json.dumps(found_d["cursor"]), encoding="utf-8")
+        many = []
+        for idx in range(35):
+            many.append(_message("user", f"[codex-bridge-turn:t-{idx}]\nauto {idx}"))
+            many.append(_message("assistant", f"reply {idx}"))
+        many.append(_message("user", "human constraint at message 71"))
+        _append(rollout_d, *many)
+
+        with mock.patch.object(cb, "_prepare_queue", return_value=["codex", "queue"]), \
+             mock.patch.object(cb, "_run_queue") as run_queue_d:
+            rc_d, res_d = self.run_bridge("send", "--thread", tid_d, "--cursor-file", str(cursor_d), "--message", "next", "--timeout", "1")
+        self.assertEqual(rc_d, 2)
+        self.assertEqual(res_d["status"], "resync_required")
+        self.assertEqual(res_d["reason"], "unseen_human_messages")
+        self.assertEqual(res_d["unseen_human_messages"], 1)
+        self.assertFalse(res_d["enqueued"])
+        run_queue_d.assert_not_called()
+
+    def test_history_cursor_matches_consumed_snapshot_and_handles_descending_rpc_pages(self) -> None:
+        # 1. Local snapshot + commentary-heavy stale RPC: local messages and exact consumed cursor must win.
+        tid = "01a20000-0000-7000-8000-000000000086"
+        rollout = self.write_rollout(tid, _message("user", "q1"), _message("assistant", "a1"))
+        initial_size = rollout.stat().st_size
+
+        orig_sync_single = cb._sync_single_file
+
+        def sync_and_append_after(*args, **kwargs):
+            res = orig_sync_single(*args, **kwargs)
+            # Simulate a concurrent human message written right after _sync_single_file finishes.
+            _append(rollout, _message("user", "late human message"))
+            return res
+
+        stale_rpc = {
+            "thread/read": {
+                "thread": {
+                    "id": tid,
+                    "name": "RPC标题",
+                    "turns": [{
+                        "id": "t-1",
+                        "items": [
+                            {"type": "userMessage", "content": [{"type": "text", "text": "q1"}]},
+                            {"type": "agentMessage", "phase": "commentary", "text": "step 1"},
+                            {"type": "agentMessage", "phase": "commentary", "text": "step 2"},
+                            {"type": "agentMessage", "phase": "final_answer", "text": "stale a1"},
+                        ],
+                    }],
+                }
+            },
+            "thread/turns/list": None,
+        }
+        with mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
+             mock.patch.object(cb, "_call_app_server_readonly", return_value=stale_rpc), \
+             mock.patch.object(cb, "_sync_single_file", side_effect=sync_and_append_after):
+            rc_h, hist = self.run_bridge("history", "--thread", tid, "--turns", "5")
+        self.assertEqual(rc_h, 0)
+        self.assertEqual(hist["source_backend"], "rollout_files")
+        self.assertEqual(hist["title"], "RPC标题")
+        self.assertEqual(hist["cursor"]["offset"], initial_size)
+        self.assertEqual([m["text"] for m in hist["messages"]], ["q1", "a1"])
+
+        # Subsequent sync from history's cursor must observe the late human message (not skip it!).
+        cf = self.root / "hist_cursor.json"
+        cf.write_text(json.dumps(hist["cursor"]), encoding="utf-8")
+        rc_s, synced = self.run_bridge("sync", "--thread", tid, "--cursor-file", str(cf))
+        self.assertEqual(rc_s, 0)
+        self.assertEqual([m["text"] for m in synced["messages"]], ["late human message"])
+
+        # 2. RPC-only descending paginated thread/turns/list -> chronological order, latest turn, cursor=None
+        tid_rpc = "01a20000-0000-7000-8000-000000000087"
+
+        def fake_paged_turns(_exe, _home, calls, timeout_sec=15.0, *, experimental_api=False):
+            if any(m == "thread/read" for m, _ in calls):
+                return {
+                    "thread/read": {"thread": {"id": tid_rpc, "name": "仅RPC历史"}},
+                    "thread/turns/list": {
+                        "data": [
+                            {"id": "turn-09", "items": [
+                                {"type": "userMessage", "text": "q9"},
+                                {"type": "agentMessage", "phase": "final_answer", "text": "a9"},
+                            ]},
+                            {"id": "turn-08", "items": [
+                                {"type": "userMessage", "text": "q8"},
+                                {"type": "agentMessage", "phase": "final_answer", "text": "a8"},
+                            ]},
+                        ],
+                        "nextCursor": "p2",
+                    },
+                }
+            return {
+                "thread/turns/list": {
+                    "data": [
+                        {"id": "turn-07", "items": [
+                            {"type": "userMessage", "text": "q7"},
+                            {"type": "agentMessage", "phase": "final_answer", "text": "a7"},
+                        ]}
+                    ],
+                    "nextCursor": None,
+                }
+            }
+
+        with mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
+             mock.patch.object(cb, "_call_app_server_readonly", side_effect=fake_paged_turns):
+            rc_r, hist_r = self.run_bridge("history", "--thread", tid_rpc, "--turns", "1")
+        self.assertEqual(rc_r, 0)
+        self.assertEqual(hist_r["source_backend"], "app-server")
+        self.assertIsNone(hist_r["cursor"])
+        self.assertEqual([m["text"] for m in hist_r["messages"]], ["q9", "a9"])
+        self.assertIn("read-only preview", hist_r["warning"])
+
+    def test_new_title_sends_once_and_does_not_overwrite_first_turn_error(self) -> None:
+        tid = "01a20000-0000-7000-8000-000000000088"
+        rollout = self.sessions / f"rollout-2026-12-07T10-00-00-{tid}.jsonl"
+        rollout.write_bytes(_jsonl({"type": "session_meta", "payload": {"id": tid, "cwd": str(self.root), "source": "vscode"}}))
+
+        # Scenario 1: Turn fails AND title RPC also fails -> top-level error preserves first-turn failure.
+        name_calls: list[dict] = []
+        scenario = "turn_fail"
+
+        class FakeStdin:
+            def __init__(self, out_queue: list[bytes]) -> None:
+                self.out_queue = out_queue
+
+            def write(self, data: bytes) -> int:
+                msg = json.loads(data.decode("utf-8"))
+                method = msg.get("method")
+                req_id = msg.get("id")
+                if method == "initialize":
+                    self.out_queue.append(json.dumps({"id": req_id, "result": {}}).encode("utf-8") + b"\n")
+                elif method == "thread/start":
+                    self.out_queue.append(json.dumps({
+                        "id": req_id,
+                        "result": {"thread": {"id": tid, "source": "vscode", "path": str(rollout)}},
+                    }).encode("utf-8") + b"\n")
+                elif method == "turn/start":
+                    self.out_queue.append(json.dumps({"id": req_id, "result": {"turn": {"id": "turn-1"}}}).encode("utf-8") + b"\n")
+                    if scenario == "turn_fail":
+                        self.out_queue.append(json.dumps({
+                            "method": "turn/completed",
+                            "params": {"threadId": tid, "turn": {"id": "turn-1", "status": "failed", "error": {"message": "first-turn boom"}}},
+                        }).encode("utf-8") + b"\n")
+                    else:
+                        self.out_queue.append(json.dumps({
+                            "method": "turn/completed",
+                            "params": {"threadId": tid, "turn": {"id": "turn-1", "status": "completed", "items": [{"type": "agentMessage", "text": "ok"}]}},
+                        }).encode("utf-8") + b"\n")
+                elif method == "thread/name/set":
+                    name_calls.append(msg)
+                    if scenario == "turn_fail":
+                        self.out_queue.append(json.dumps({"id": req_id, "error": {"code": -32000, "message": "title failed"}}).encode("utf-8") + b"\n")
+                    else:
+                        # Simulate malformed response after write: must NOT retry in finally and must keep title_applied=None.
+                        self.out_queue.append(json.dumps({"id": req_id, "result": {}, "error": None}).encode("utf-8") + b"\n")
+                elif method == "thread/unsubscribe":
+                    self.out_queue.append(json.dumps({"id": req_id, "result": {"status": "unsubscribed"}}).encode("utf-8") + b"\n")
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+            def close(self) -> None:
+                self.out_queue.append(b"")
+
+        class FakeStdout:
+            def __init__(self, out_queue: list[bytes]) -> None:
+                self.out_queue = out_queue
+
+            def readline(self) -> bytes:
+                deadline = cb.time.monotonic() + 2.0
+                while not self.out_queue and cb.time.monotonic() < deadline:
+                    cb.time.sleep(0.01)
+                return self.out_queue.pop(0) if self.out_queue else b""
+
+            def close(self) -> None:
+                pass
+
+        class FakeProc:
+            def __init__(self, *_a, **_kw) -> None:
+                self.out_queue: list[bytes] = []
+                self.stdin = FakeStdin(self.out_queue)
+                self.stdout = FakeStdout(self.out_queue)
+                self.stderr = io.BytesIO(b"")
+                self.returncode: int | None = None
+
+            def poll(self) -> int | None:
+                return self.returncode
+
+            def wait(self, timeout: float | None = None) -> int:
+                self.returncode = 0
+                return 0
+
+            def terminate(self) -> None:
+                self.returncode = 0
+
+            def kill(self) -> None:
+                self.returncode = -9
+
+        with mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
+             mock.patch.object(cb, "_supports_app_server_stdio", return_value=True), \
+             mock.patch.object(cb.subprocess, "Popen", side_effect=FakeProc):
+            rc_f, res_f = self.run_bridge("new", "--cwd", str(self.root), "--title", "首轮失败保留主错", "--prompt", "hi")
+            self.assertEqual(rc_f, 1)
+            self.assertEqual(res_f["error"], "first-turn boom")
+            self.assertFalse(res_f["title_applied"])
+            self.assertEqual(len(name_calls), 1)
+
+            name_calls.clear()
+            scenario = "malformed_title_ack"
+            rc_m, res_m = self.run_bridge("new", "--cwd", str(self.root), "--title", "只发一次命名", "--prompt", "hi")
+            self.assertEqual(rc_m, 0)
+            self.assertIsNone(res_m["title_applied"])
+            self.assertEqual(len(name_calls), 1)
+
+    def test_list_search_matches_full_first_message_from_earliest_shard_only(self) -> None:
+        tid = "01a20000-0000-7000-8000-000000000089"
+        meta = {"type": "session_meta", "payload": {"id": tid, "cwd": str(self.root), "source": "vscode"}}
+        s1 = self.sessions / f"rollout-2026-12-06T10-00-00-{tid}.jsonl"
+        s2 = self.sessions / f"rollout-2026-12-06T11-00-00-{tid}.jsonl"
+        long_first = ("padding " * 30) + "deep-needle-token"
+        s1.write_bytes(_jsonl(meta, _message("user", long_first), _message("assistant", "a1")))
+        s2.write_bytes(_jsonl(meta, _message("user", "followup-only-token"), _message("assistant", "a2")))
+
+        with mock.patch.object(cb, "find_codex_exe", return_value=None):
+            rc_hit, hit = self.run_bridge("list", "--cwd", str(self.root), "--search", "deep-needle-token")
+            rc_miss, miss = self.run_bridge("list", "--cwd", str(self.root), "--search", "followup-only-token")
+        self.assertEqual(rc_hit, 0)
+        self.assertEqual([t["thread_id"] for t in hit["threads"]], [tid])
+        self.assertLessEqual(len(hit["threads"][0]["preview"]), 160)
+        self.assertEqual(rc_miss, 0)
+        self.assertEqual(miss["threads"], [])
+
+    def test_doctor_and_discovery_prefer_binary_with_both_queue_and_app_server(self) -> None:
+        old_bin = self.root / ("codex_old.exe" if cb.sys.platform == "win32" else "codex_old")
+        new_bin = self.root / ("codex_new.exe" if cb.sys.platform == "win32" else "codex_new")
+        for b in (old_bin, new_bin):
+            b.write_text("#!/bin/sh\n", encoding="utf-8")
+            b.chmod(0o755)
+
+        def fake_queue_caps(exe: Path):
+            return (True, True, True)
+
+        def fake_app_server(exe: Path):
+            return exe == new_bin
+
+        with mock.patch.dict(cb.os.environ, {}, clear=False), \
+             mock.patch.object(cb, "find_codex_exe", self.real_executable_lookup), \
+             mock.patch.object(cb, "_find_windows_desktop_bins", return_value=[old_bin, new_bin]), \
+             mock.patch.object(cb, "_find_store_codex_exes", return_value=[]), \
+             mock.patch.object(cb, "_find_macos_codex_bins", return_value=[old_bin, new_bin]), \
+             mock.patch.object(cb, "_find_linux_codex_bins", return_value=[old_bin, new_bin]), \
+             mock.patch.object(cb.shutil, "which", return_value=None), \
+             mock.patch.object(cb, "_queue_capabilities", side_effect=fake_queue_caps), \
+             mock.patch.object(cb, "_supports_app_server_stdio", side_effect=fake_app_server):
+            cb.os.environ.pop("CODEX_BIN", None)
+            chosen = cb.find_codex_exe()
+            self.assertEqual(chosen, new_bin)
+
+            # Explicit --codex-bin keeps precedence and doctor reports missing app_server_stdio warning.
+            rc_doc, doc = _run_cli(["doctor", "--codex-bin", str(old_bin)])
+            self.assertEqual(rc_doc, 0)
+            self.assertEqual(Path(doc["codex_exe"]), old_bin)
+            self.assertFalse(doc["app_server_supported"])
+            self.assertIn("app_server_stdio", doc["missing_capabilities"])
+            self.assertIsNotNone(doc["warning"])
 
     def test_history_reads_multi_shard_turns_and_list_search_filters_and_paginates(self) -> None:
         tid = "01a20000-0000-7000-8000-000000000078"

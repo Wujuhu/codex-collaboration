@@ -228,7 +228,7 @@ flowchart LR
     A --> B["创建或绑定线程"]
     B --> C["用户在 Codex App 打开线程"]
     B --> S["宿主用 sync 读回新消息"]
-    S --> W["宿主用 send 或 watch 加 queue"]
+    S --> W["宿主用原子 send 投递"]
     W --> C
     C --> D["用户提出修正或追问"]
     D --> R["本地 rollout 记录人工发言和 Codex 回复"]
@@ -241,14 +241,14 @@ flowchart LR
 
 | 子命令 | 用途 |
 | --- | --- |
-| `doctor` | 报告 Codex 可执行文件、队列和 App Server 能力及原生监听后端。 |
+| `doctor` | 报告选中的 Codex 可执行文件（优先同时支持 `queue` 与 `app-server`）、缺失能力提示及原生监听后端。 |
 | `projects --match PATH` | 列出 Desktop 项目并定位匹配当前工作区的项目。 |
 | `open-project --path PATH` | 请求 Codex Desktop 注册项目。按返回状态区分已确认注册、已提交启动请求和桌面不可用。 |
 | `new [--cwd PATH] [--title TITLE] --message-file FILE` | 创建符合默认显示条件的交互线程并可自动通过 `thread/name/set` 命名标题，发起首轮对话。省略 `--cwd` 可请求最近聊天。 |
 | `rename --thread ID --title TITLE` | 通过官方 `thread/name/set` 重命名已有本机线程，不抢占 Codex App 写锁。 |
 | `list [--cwd PATH] [--search TEXT] --limit 8` | 列出近期本机线程（支持按项目路径、关键词 `--search` 筛选及 `--skip` 分页），包括压缩历史。 |
 | `history --thread ID [--turns 5]` | 按 ID 回读已有线程的最近几轮对话、标题/项目元信息与初始同步游标（支持跨分片回退）。 |
-| `status --thread ID --tag TAG [--queue-id ID]` | 非阻塞诊断单条投递/回合状态（`completed`、`in_progress`、`queued`、`pending_or_unknown`、`gap`），不占写锁。 |
+| `status --thread ID [--tag TAG] [--queue-id ID]` | 非阻塞诊断指定 tag 投递、队列回执或最近观察到的回合状态（`completed`、`in_progress`、支持时返回 `queued`、`pending_or_unknown`、`gap`），不占写锁。 |
 | `find --thread ID` | 定位线程 rollout，可读时返回同步游标。 |
 | `sync --thread ID --cursor-file FILE` | 读取新记录的消息，返回下一页应使用的同步游标。 |
 | `queue --thread ID --tag TAG --message-file FILE` | 底层单次带标记入队命令；常规投递优先使用原子 `send`。 |

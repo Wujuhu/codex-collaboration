@@ -26,9 +26,7 @@ If the project list is empty, open a separate `ask_question` asking for a path o
 
 Use `run_command` for the core `send` command with `WaitMsBeforeAsync: 500` and `NotificationTimeoutSeconds: 180`. Allow enough time for the bridge's own listener deadline and final JSON output. Save the returned task ID with the binding, thread, and tag. Accept its completion notification only for that pending send.
 
-For a split workflow, start `watch` with the same background settings. Submit one `queue` only if an independently verified signal confirms the native watcher is registered. A returned background task ID alone confirms task acceptance. Use atomic `send` when a readiness signal is unavailable.
-
-Use `manage_task` to stop an owned wait task if the user cancels or rebinds. Also stop an owned split listener after a definitive queue rejection. Treat cancellation after an attempted send as a delivery whose result may be uncertain. Resume the original tag if the user asks to recover it.
+Use `manage_task` to stop an owned wait task if the user cancels or rebinds. Treat cancellation after an attempted send as a delivery whose result may be uncertain, and follow the core `status` / `watch` recovery steps with the original tag if the user asks to recover it.
 
 ## Thread footer
 

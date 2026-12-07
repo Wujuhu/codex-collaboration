@@ -228,7 +228,7 @@ flowchart LR
     A --> B["Create or bind the thread"]
     B --> C["User opens the thread in Codex App"]
     B --> S["Host reads new context with sync"]
-    S --> W["Host uses send or watch + queue"]
+    S --> W["Host sends with atomic send"]
     W --> C
     C --> D["User adds a correction or question"]
     D --> R["Local rollout records user messages and Codex replies"]
@@ -241,14 +241,14 @@ Run the following subcommands with `python path/to/codex_bridge.py`, or `python3
 
 | Command | Purpose |
 | --- | --- |
-| `doctor` | Report the selected Codex binary, queue and App Server capabilities, and native watcher. |
+| `doctor` | Report the selected Codex binary (preferring full `queue` + `app-server` support), missing capabilities, and native watcher. |
 | `projects --match PATH` | List Desktop projects and identify the matching workspace. |
 | `open-project --path PATH` | Request project registration via Codex Desktop. Read the returned status to distinguish confirmed registration, a submitted launch, and an unavailable desktop. |
 | `new [--cwd PATH] [--title TITLE] --message-file FILE` | Create an eligible interactive thread, optionally set a concise sidebar title via `thread/name/set`, and start its first turn. Omit `--cwd` to request Recent. |
 | `rename --thread ID --title TITLE` | Rename an existing local Codex thread via `thread/name/set` without acquiring its writer lock. |
 | `list [--cwd PATH] [--search TEXT] --limit 8` | List recent local threads (with optional workspace, keyword search, and `--skip` pagination) including compressed entries. |
 | `history --thread ID [--turns 5]` | Read recent turns, title/project metadata, and an initial sync cursor for an existing thread (App Server read with multi-shard rollout fallback). |
-| `status --thread ID --tag TAG [--queue-id ID]` | Diagnose a single delivery or tagged turn (`completed`, `in_progress`, `queued`, `pending_or_unknown`, `gap`) without blocking or taking a writer lock. |
+| `status --thread ID [--tag TAG] [--queue-id ID]` | Diagnose a tagged delivery, queue receipt, or latest observed turn (`completed`, `in_progress`, `queued` when supported, `pending_or_unknown`, `gap`) without blocking or taking a writer lock. |
 | `find --thread ID` | Resolve a thread’s rollout and return its synchronization cursor when readable. |
 | `sync --thread ID --cursor-file FILE` | Read newly recorded messages and return the next synchronization cursor. |
 | `queue --thread ID --tag TAG --message-file FILE` | Low-level one-shot enqueue with a correlation tag. Prefer atomic `send` for normal turns. |

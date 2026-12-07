@@ -12,13 +12,7 @@ If the user selects an existing project or a custom path, display a second menu 
 
 Run the core `sync` before the follow-up. Then run the whole `send` command in one synchronous shell call. Give the shell call a longer timeout than the bridge, for example at least 180 seconds for `send --timeout 150`. If the shell has a hard cap, choose a shorter bridge timeout so its recovery JSON can return.
 
-On timeout, save just the returned `resume_state` as UTF-8 JSON and resume the same listener.
-
-```bash
-python "$BRIDGE" watch --thread "<thread-id>" --tag "<tag>" --resume-state-file "<watch-state-file>" --timeout 150
-```
-
-Keep the original tag for an accepted or uncertain delivery. Keep the independent sync cursor for the next follow-up.
+On bridge timeout, save just the returned `resume_state` as UTF-8 JSON and resume the same listener with the core `watch --resume-state-file` command. If the shell call itself is interrupted or times out before returning `resume_state`, run `status --thread "<thread-id>" --tag "<tag>" --cursor-file "<sync-cursor-file>"` first to check whether the turn already completed, is still running, or remains unknown before reattaching `watch`. Keep the original tag and the independent sync cursor across recovery.
 
 ## Thread footer
 

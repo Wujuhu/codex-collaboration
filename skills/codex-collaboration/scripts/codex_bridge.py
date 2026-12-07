@@ -669,10 +669,16 @@ def find_codex_exe(
     if configured and not (verify_queue or require_resume or require_remote):
         return unique[0]
 
+    fallback_match: Path | None = None
     for cand in unique:
         queue, resume, remote = _queue_capabilities(cand)
         if queue and (not require_resume or resume) and (not require_remote or remote):
-            return cand
+            if configured or _supports_app_server_stdio(cand):
+                return cand
+            if fallback_match is None:
+                fallback_match = cand
+    if fallback_match is not None:
+        return fallback_match
     return None if verify_queue or require_resume or require_remote else unique[0]
 
 
@@ -680,6 +686,23 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     exe = find_codex_exe(args.codex_bin)
     queue, resume, remote = _queue_capabilities(exe) if exe else (False, False, False)
     app_server_supported = _supports_app_server_stdio(exe) if exe else False
+    missing_capabilities: list[str] = []
+    if not queue:
+        missing_capabilities.append("queue")
+    if not resume:
+        missing_capabilities.append("resume")
+    if not remote:
+        missing_capabilities.append("remote")
+    if not app_server_supported:
+        missing_capabilities.append("app_server_stdio")
+    warning = None
+    if exe is None:
+        warning = "No codex executable found. Set --codex-bin or CODEX_BIN, or install Codex Desktop/CLI."
+    elif missing_capabilities:
+        warning = (
+            f"Selected Codex binary ({exe}) lacks capabilities: {', '.join(missing_capabilities)}. "
+            "Pass --codex-bin or set CODEX_BIN if another newer Codex binary is installed."
+        )
     _emit_json(
         {
             "status": "ok" if queue else "unsupported",
@@ -690,6 +713,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "resume_supported": resume,
             "remote_supported": remote,
             "app_server_supported": app_server_supported,
+            "missing_capabilities": missing_capabilities,
+            "warning": warning,
         }
     )
     return 0 if queue else 2
@@ -763,22 +788,23 @@ def _indexed_timestamp(value: str) -> float:
     return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
 
 
-def _extract_first_user_preview(path: Path, max_lines: int = 80) -> str | None:
+def _extract_first_user_message(path: Path) -> str | None:
     try:
         with path.open("rb") as f:
-            for _ in range(max_lines):
-                raw = f.readline()
-                if not raw:
-                    break
+            for raw in f:
                 msg = _sync_message(raw)
                 if msg and msg.get("role") == "user":
                     text = (msg.get("text") or "").strip()
                     if text:
-                        compact = " ".join(text.split())
-                        return compact[:160]
+                        return " ".join(text.split())
     except OSError:
         return None
     return None
+
+
+def _extract_first_user_preview(path: Path) -> str | None:
+    full = _extract_first_user_message(path)
+    return full[:160] if full else None
 
 
 def list_recent_threads(
@@ -898,6 +924,13 @@ def list_recent_threads(
             },
         ))
     ranked.sort(key=lambda row: row[0], reverse=True)
+    plain_shards_by_thread: dict[str, list[Path]] = {}
+    for _, item in ranked:
+        if not item["compressed"]:
+            plain_shards_by_thread.setdefault(item["thread_id"].casefold(), []).append(Path(item["rollout_path"]))
+    for shard_list in plain_shards_by_thread.values():
+        shard_list.sort(key=_rollout_selection_key)
+
     seen_ids: set[str] = set()
     matched: list[dict] = []
     for _, item in ranked:
@@ -916,12 +949,14 @@ def list_recent_threads(
                 )
             ).casefold()
             if search_needle not in haystack:
-                preview = None
-                if not item["compressed"]:
-                    preview = _extract_first_user_preview(Path(item["rollout_path"]))
-                if not preview or search_needle not in preview.casefold():
+                first_msg = None
+                for shard in plain_shards_by_thread.get(key, []):
+                    first_msg = _extract_first_user_message(shard)
+                    if first_msg:
+                        break
+                if not first_msg or search_needle not in first_msg.casefold():
                     continue
-                item["preview"] = preview
+                item["preview"] = first_msg[:160]
         matched.append(item)
         if len(matched) > skip + limit:
             break
@@ -984,7 +1019,9 @@ class IncrementalParser:
         state = resume_state or {}
         self.thread_id = thread_id
         self.path = path
+        self.initial_path = path
         self.committed_offset = max(0, offset)
+        self.initial_offset = self.committed_offset
         self.read_offset = self.committed_offset
         self.buffer = b""
         self.correlation_id = correlation_id
@@ -2042,6 +2079,20 @@ class _AppServerRpcError(Exception):
         super().__init__(f"{method} failed: {info.get('message') or value}")
 
 
+def _parse_strict_rpc_result(msg: dict, method: str) -> dict:
+    has_result = "result" in msg
+    has_error = "error" in msg
+    if has_result and has_error:
+        raise ValueError(f"{method} returned malformed JSON-RPC response containing both result and error")
+    if has_error:
+        if msg["error"] is None:
+            raise ValueError(f"{method} returned malformed JSON-RPC error: null")
+        raise _AppServerRpcError(method, msg["error"])
+    if not has_result or not isinstance(msg["result"], dict):
+        raise ValueError(f"{method} returned no valid JSON-RPC result")
+    return msg["result"]
+
+
 MAX_THREAD_TITLE_LENGTH = 200
 
 
@@ -2194,11 +2245,13 @@ def _run_new_via_app_server(
     interrupt_status = "not_attempted"
     unsubscribe_status = "not_attempted"
     title_applied: bool | None = None
+    title_attempted = False
     title_error: str | None = None
+    turn_error: str | None = None
 
     def _try_apply_title(until: float | None) -> None:
-        nonlocal title_applied, title_error
-        if not title or not thread_id or title_applied is not None:
+        nonlocal title_applied, title_attempted, title_error
+        if not title or not thread_id or title_attempted or title_applied is not None:
             return
         if proc.poll() is not None or stream_closed:
             return
@@ -2207,6 +2260,7 @@ def _run_new_via_app_server(
         )
         if not has_rollout and terminal != "completed":
             return
+        title_attempted = True
         try:
             _request(6, "thread/name/set", {"threadId": thread_id, "name": title}, until)
             title_applied = True
@@ -2214,12 +2268,12 @@ def _run_new_via_app_server(
             title_applied = False
             title_error = str(exc)
             diagnostics.append(title_error)
-        except (TimeoutError, EOFError) as exc:
+        except (TimeoutError, EOFError, ValueError) as exc:
             title_applied = None
             title_error = str(exc)
             diagnostics.append(title_error)
-        except (OSError, RuntimeError, ValueError) as exc:
-            title_applied = False
+        except (OSError, RuntimeError) as exc:
+            title_applied = None
             title_error = str(exc)
             diagnostics.append(title_error)
 
@@ -2231,7 +2285,7 @@ def _run_new_via_app_server(
         return None
 
     def _record_notification(msg: dict) -> None:
-        nonlocal last_agent_message, terminal
+        nonlocal last_agent_message, terminal, turn_error
         params = msg.get("params")
         method = msg.get("method")
         if (
@@ -2253,7 +2307,9 @@ def _run_new_via_app_server(
         elif method == "error":
             error = params.get("error")
             if isinstance(error, dict) and isinstance(error.get("message"), str):
-                diagnostics.append(error["message"][:2048])
+                msg_text = error["message"][:2048]
+                diagnostics.append(msg_text)
+                turn_error = msg_text
         elif isinstance(turn, dict):
             status = turn.get("status")
             if status not in ("completed", "failed", "interrupted", "aborted"):
@@ -2268,7 +2324,9 @@ def _run_new_via_app_server(
                         break
             error = turn.get("error")
             if isinstance(error, dict) and isinstance(error.get("message"), str):
-                diagnostics.append(error["message"][:2048])
+                msg_text = error["message"][:2048]
+                diagnostics.append(msg_text)
+                turn_error = msg_text
 
     def _receive(until: float | None) -> dict:
         nonlocal stream_closed
@@ -2297,12 +2355,7 @@ def _run_new_via_app_server(
         while True:
             msg = _receive(until)
             if type(msg.get("id")) is int and msg["id"] == request_id and "method" not in msg:
-                if "error" in msg:
-                    raise _AppServerRpcError(method, msg["error"])
-                result = msg.get("result")
-                if not isinstance(result, dict):
-                    raise ValueError(f"{method} returned no valid result")
-                return result
+                return _parse_strict_rpc_result(msg, method)
             _accept_notification(msg, until)
 
     def _remember_thread(result: dict) -> None:
@@ -2395,7 +2448,7 @@ def _run_new_via_app_server(
                 except (_AppServerRpcError, EOFError, OSError, RuntimeError, ValueError) as exc:
                     interrupt_status = "unconfirmed"
                     diagnostics.append(str(exc))
-            if title and title_applied is None:
+            if title and not title_attempted and title_applied is None:
                 _try_apply_title(time.monotonic() + 1.5)
             try:
                 result = _request(5, "thread/unsubscribe", {"threadId": thread_id}, time.monotonic() + 1.0)
@@ -2471,7 +2524,8 @@ def _run_new_via_app_server(
     elif error is not None or not process_exited or proc.returncode != 0 or terminal not in (None, "completed"):
         status = "error"
         if not error:
-            error = (diagnostics[-1] if diagnostics else stderr_text.strip()) or (
+            non_title_diags = [d for d in diagnostics if d != title_error]
+            error = (turn_error or (non_title_diags[-1] if non_title_diags else None) or stderr_text.strip()) or (
                 f"Codex App Server turn status: {terminal or 'unknown'} (process code: {proc.returncode})"
             )
     elif thread_id and terminal == "completed":
@@ -2847,18 +2901,14 @@ def _run_rename_via_app_server(
                         "error": {"code": -32601, "message": f"Unsupported server request: {msg.get('method')}"},
                     }, until)
                 continue
-            if msg.get("id") != request_id:
+            if type(msg.get("id")) is not int or msg["id"] != request_id:
                 continue
-            if "error" in msg and msg["error"] is not None:
-                raise _AppServerRpcError(method, msg["error"])
-            if "result" not in msg or not isinstance(msg["result"], dict):
-                raise ValueError(f"{method} returned no valid JSON-RPC result")
-            return msg["result"]
+            return _parse_strict_rpc_result(msg, method)
 
     renamed: bool | None = False
     rename_sent = False
     timed_out = False
-    eof_after_send = False
+    uncertain_after_send = False
     error: str | None = None
     workers = [
         threading.Thread(target=reader, daemon=True)
@@ -2880,14 +2930,23 @@ def _run_rename_via_app_server(
     except TimeoutError:
         timed_out = True
         renamed = None if rename_sent else False
-    except EOFError as exc:
-        error = str(exc)
-        if rename_sent:
-            eof_after_send = True
-            renamed = None
-    except (_AppServerRpcError, OSError, RuntimeError, ValueError) as exc:
+    except _AppServerRpcError as exc:
         error = str(exc)
         renamed = False
+    except (EOFError, ValueError) as exc:
+        error = str(exc)
+        if rename_sent:
+            uncertain_after_send = True
+            renamed = None
+        else:
+            renamed = False
+    except (OSError, RuntimeError) as exc:
+        error = str(exc)
+        if rename_sent:
+            uncertain_after_send = True
+            renamed = None
+        else:
+            renamed = False
     finally:
         if workers[-1] in started:
             outgoing.put(None)
@@ -2924,13 +2983,13 @@ def _run_rename_via_app_server(
             "stderr_tail": stderr_text[-1000:],
             "returncode": proc.returncode,
         }
-    if eof_after_send:
+    if uncertain_after_send:
         return 1, {
             **base,
             "status": "uncertain",
             "renamed": None,
             "process_exited": process_exited,
-            "error": error or "Codex App Server closed before confirming thread/name/set.",
+            "error": error or "Codex App Server did not confirm thread/name/set.",
             "stderr_tail": stderr_text[-1000:],
             "returncode": proc.returncode,
         }
@@ -3230,6 +3289,8 @@ def _call_app_server_readonly(
     codex_home: Path,
     calls: list[tuple[str, dict]],
     timeout_sec: float = 10.0,
+    *,
+    experimental_api: bool = False,
 ) -> dict[str, dict | None]:
     """Run short-lived read-only JSON-RPC queries without thread/resume or writer locks."""
     results: dict[str, dict | None] = {method: None for method, _ in calls}
@@ -3339,14 +3400,9 @@ def _call_app_server_readonly(
                 if "id" in msg:
                     _send({"id": msg["id"], "error": {"code": -32601, "message": "unsupported"}}, until)
                 continue
-            if msg.get("id") != req_id:
+            if type(msg.get("id")) is not int or msg["id"] != req_id:
                 continue
-            if "error" in msg and msg["error"] is not None:
-                raise _AppServerRpcError(method, msg["error"])
-            res = msg.get("result")
-            if not isinstance(res, dict):
-                raise ValueError("invalid JSON-RPC result")
-            return res
+            return _parse_strict_rpc_result(msg, method)
 
     workers = [
         threading.Thread(target=fn, daemon=True)
@@ -3357,13 +3413,18 @@ def _call_app_server_readonly(
         for w in workers:
             w.start()
             started.append(w)
-        _req(1, "initialize", {"clientInfo": {"name": "codex-bridge", "title": "Codex Bridge", "version": "1.0.0"}}, deadline)
+        init_params: dict = {
+            "clientInfo": {"name": "codex-bridge", "title": "Codex Bridge", "version": "1.0.0"},
+        }
+        if experimental_api:
+            init_params["capabilities"] = {"experimentalApi": True}
+        _req(1, "initialize", init_params, deadline)
         _send({"method": "initialized", "params": {}}, deadline)
         next_id = 2
         for method, params in calls:
             try:
                 results[method] = _req(next_id, method, params, deadline)
-            except _AppServerRpcError:
+            except (_AppServerRpcError, ValueError):
                 results[method] = None
             next_id += 1
     except (TimeoutError, EOFError, OSError, RuntimeError, ValueError):
@@ -3419,19 +3480,55 @@ def _thread_metadata_summary(codex_home: Path, thread_id: str, cwd: str | None =
     }
 
 
-def _extract_app_server_turns_messages(turns_payload: dict | None) -> list[dict]:
-    if not isinstance(turns_payload, dict):
+def _turn_sort_key(turn: dict) -> tuple[int, str] | None:
+    for field in ("createdAt", "created_at", "timestamp", "startedAt", "started_at"):
+        val = turn.get(field)
+        if isinstance(val, (int, float)):
+            return (0, f"{val:020.6f}")
+        if isinstance(val, str) and val.strip():
+            return (1, val.strip())
+    tid = turn.get("id")
+    if isinstance(tid, str) and tid.strip():
+        return (2, tid.strip())
+    return None
+
+
+def _normalize_turns_chronological(turns: list[dict], *, default_descending: bool = False) -> list[dict]:
+    valid = [t for t in turns if isinstance(t, dict)]
+    if len(valid) < 2:
+        return valid
+    first_key = _turn_sort_key(valid[0])
+    last_key = _turn_sort_key(valid[-1])
+    if first_key is not None and last_key is not None and first_key[0] == last_key[0]:
+        if first_key[1] > last_key[1]:
+            return list(reversed(valid))
+        if first_key[1] < last_key[1]:
+            return valid
+    return list(reversed(valid)) if default_descending else valid
+
+
+def _extract_app_server_turns_messages(
+    turns_payload: dict | list | None,
+    *,
+    default_descending: bool = False,
+) -> list[dict]:
+    if isinstance(turns_payload, list):
+        turns = turns_payload
+    elif isinstance(turns_payload, dict):
+        turns = turns_payload.get("turns") or turns_payload.get("data") or []
+    else:
         return []
-    turns = turns_payload.get("turns") or turns_payload.get("data") or []
     if not isinstance(turns, list):
         return []
+    ordered_turns = _normalize_turns_chronological(turns, default_descending=default_descending)
     out: list[dict] = []
-    for turn in turns:
-        if not isinstance(turn, dict):
-            continue
+    for turn in ordered_turns:
         items = turn.get("items") or []
         if not isinstance(items, list):
             continue
+        turn_id = turn.get("id")
+        final_agents: list[dict] = []
+        commentary_agents: list[dict] = []
         for item in items:
             if not isinstance(item, dict):
                 continue
@@ -3451,27 +3548,53 @@ def _extract_app_server_turns_messages(turns_payload: dict | None) -> list[dict]
                     "origin": "bridge" if tag else "desktop_or_human",
                     "correlation_id": tag,
                     "text": clean.strip() if tag else raw_text,
-                    "turn_id": turn.get("id"),
+                    "turn_id": turn_id,
                 })
             elif itype in ("agentMessage", "agent_message"):
                 text = (item.get("text") or "").strip() if isinstance(item.get("text"), str) else ""
-                if text:
-                    out.append({
-                        "role": "assistant",
-                        "origin": "codex",
-                        "tag": None,
-                        "text": text,
-                        "turn_id": turn.get("id"),
-                    })
+                if not text:
+                    continue
+                entry = {
+                    "role": "assistant",
+                    "origin": "codex",
+                    "tag": None,
+                    "text": text,
+                    "turn_id": turn_id,
+                }
+                phase = item.get("phase")
+                if phase in (None, "final_answer"):
+                    final_agents.append(entry)
+                else:
+                    commentary_agents.append(entry)
+        if final_agents:
+            out.extend(final_agents)
+        elif commentary_agents:
+            out.append(commentary_agents[-1])
     return out
 
 
 def _trim_messages_by_turns(messages: list[dict], max_turns: int, max_messages: int) -> list[dict]:
     selected = messages
     if max_turns > 0:
-        user_indices = [idx for idx, m in enumerate(selected) if m.get("role") == "user"]
-        if len(user_indices) > max_turns:
-            selected = selected[user_indices[-max_turns]:]
+        turn_order: list[str] = []
+        seen_turns: set[str] = set()
+        for m in selected:
+            tid = m.get("turn_id")
+            if isinstance(tid, str) and tid and tid not in seen_turns:
+                seen_turns.add(tid)
+                turn_order.append(tid)
+        if turn_order:
+            if len(turn_order) > max_turns:
+                keep = set(turn_order[-max_turns:])
+                first_idx = next(
+                    (idx for idx, m in enumerate(selected) if m.get("turn_id") in keep),
+                    0,
+                )
+                selected = [m for m in selected[first_idx:] if (m.get("turn_id") in keep or m.get("turn_id") is None)]
+        else:
+            user_indices = [idx for idx, m in enumerate(selected) if m.get("role") == "user"]
+            if len(user_indices) > max_turns:
+                selected = selected[user_indices[-max_turns]:]
     if max_messages > 0 and len(selected) > max_messages:
         selected = selected[-max_messages:]
     return selected
@@ -3489,6 +3612,86 @@ def _all_plain_rollouts_for_thread(sessions_dir: Path, thread_id: str) -> list[P
             found.append(p)
     found.sort(key=_rollout_selection_key)
     return found
+
+
+def _extract_queue_entry_text(entry: dict) -> str:
+    parts: list[str] = []
+
+    def _collect(val: object) -> None:
+        if isinstance(val, str):
+            if val:
+                parts.append(val)
+        elif isinstance(val, dict):
+            for key in ("text", "input_text", "message", "value"):
+                item_val = val.get(key)
+                if isinstance(item_val, str) and item_val:
+                    parts.append(item_val)
+            nested = val.get("content") or val.get("items")
+            if isinstance(nested, (list, dict)):
+                _collect(nested)
+        elif isinstance(val, list):
+            for elem in val:
+                _collect(elem)
+
+    if "input" in entry:
+        _collect(entry.get("input"))
+    for key in ("message", "text"):
+        if key in entry:
+            _collect(entry.get(key))
+    return "\n".join(parts)
+
+
+def _probe_queue_list(
+    codex_exe: Path | None,
+    codex_home: Path,
+    thread_id: str,
+    *,
+    queue_id: str | None,
+    tag: str | None,
+    timeout_sec: float = 10.0,
+) -> tuple[str, dict | None]:
+    if codex_exe is None or not (queue_id or tag):
+        return "not_checked", None
+    deadline = time.monotonic() + timeout_sec if timeout_sec > 0 else None
+    marker = _format_bridge_tag(tag) if tag else None
+    cursor: str | None = None
+    seen_cursors: set[str] = set()
+    checked_any = False
+    for _ in range(10):
+        remaining = timeout_sec if deadline is None else max(0.0, deadline - time.monotonic())
+        if deadline is not None and remaining <= 0:
+            return "timeout", None
+        params: dict = {"threadId": thread_id}
+        if cursor is not None:
+            params["cursor"] = cursor
+        rpc = _call_app_server_readonly(
+            codex_exe,
+            codex_home,
+            [("thread/queue/list", params)],
+            timeout_sec=remaining,
+            experimental_api=True,
+        )
+        q_res = rpc.get("thread/queue/list")
+        if not isinstance(q_res, dict):
+            return ("partial" if checked_any else "unsupported"), None
+        checked_any = True
+        entries = q_res.get("data")
+        if not isinstance(entries, list):
+            entries = q_res.get("items") or q_res.get("entries") or q_res.get("queue") or []
+        if isinstance(entries, list):
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                eid = entry.get("id") or entry.get("queueId") or entry.get("queue_id")
+                entry_text = _extract_queue_entry_text(entry)
+                if (queue_id and eid == queue_id) or (marker and marker in entry_text):
+                    return "checked", entry
+        next_cursor = q_res.get("nextCursor") or q_res.get("next_cursor")
+        if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
+            break
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+    return "checked", None
 
 
 def cmd_history(args: argparse.Namespace) -> int:
@@ -3510,7 +3713,9 @@ def cmd_history(args: argparse.Namespace) -> int:
 
     rpc_meta: dict | None = None
     rpc_messages: list[dict] = []
+    rpc_complete = True
     if codex_exe is not None and not getattr(args, "rollout_only", False):
+        deadline = time.monotonic() + args.timeout if args.timeout > 0 else None
         rpc = _call_app_server_readonly(
             codex_exe,
             codex_home,
@@ -3525,11 +3730,40 @@ def cmd_history(args: argparse.Namespace) -> int:
             th = read_res.get("thread") if isinstance(read_res.get("thread"), dict) else read_res
             if isinstance(th, dict):
                 rpc_meta = th
-                rpc_messages = _extract_app_server_turns_messages(th)
+                rpc_messages = _extract_app_server_turns_messages(th, default_descending=False)
         if not rpc_messages:
-            rpc_messages = _extract_app_server_turns_messages(rpc.get("thread/turns/list"))
+            first_page = rpc.get("thread/turns/list")
+            if isinstance(first_page, dict):
+                collected_turns: list[dict] = list(first_page.get("turns") or first_page.get("data") or [])
+                next_cursor = first_page.get("nextCursor") or first_page.get("next_cursor")
+                seen_cursors: set[str] = set()
+                pages = 1
+                while isinstance(next_cursor, str) and next_cursor and next_cursor not in seen_cursors:
+                    if pages >= 20 or (deadline is not None and time.monotonic() >= deadline):
+                        rpc_complete = False
+                        break
+                    seen_cursors.add(next_cursor)
+                    remaining = args.timeout if deadline is None else max(0.1, deadline - time.monotonic())
+                    page_rpc = _call_app_server_readonly(
+                        codex_exe,
+                        codex_home,
+                        [("thread/turns/list", {"threadId": thread_id, "cursor": next_cursor})],
+                        timeout_sec=remaining,
+                    )
+                    page = page_rpc.get("thread/turns/list")
+                    if not isinstance(page, dict):
+                        rpc_complete = False
+                        break
+                    collected_turns.extend(page.get("turns") or page.get("data") or [])
+                    next_cursor = page.get("nextCursor") or page.get("next_cursor")
+                    pages += 1
+                if isinstance(next_cursor, str) and next_cursor:
+                    rpc_complete = False
+                rpc_messages = _extract_app_server_turns_messages(
+                    collected_turns, default_descending=True
+                )
 
-    if not plain_shards and not rpc_messages:
+    if not plain_shards and not rpc_messages and rpc_meta is None:
         if has_compressed:
             meta_sum = _thread_metadata_summary(codex_home, thread_id)
             _emit_json({
@@ -3556,7 +3790,8 @@ def cmd_history(args: argparse.Namespace) -> int:
     rollout_messages: list[dict] = []
     rollout_cwd: str | None = None
     rollout_source = None
-    latest_cursor = None
+    local_cursor = None
+    local_read_error = False
     latest_rollout = plain_shards[-1] if plain_shards else None
     for shard in plain_shards:
         meta = read_session_meta(shard)
@@ -3565,23 +3800,28 @@ def cmd_history(args: argparse.Namespace) -> int:
                 rollout_cwd = meta["cwd"]
             if meta.get("source") is not None:
                 rollout_source = meta.get("source")
-        try:
-            _sync_single_file(shard, 0, 0, rollout_messages, thread_id=thread_id)
-        except OSError:
-            continue
+        _, _, _, _, shard_cursor, read_err = _sync_single_file(
+            shard, 0, 0, rollout_messages, thread_id=thread_id
+        )
+        if read_err is not None:
+            local_read_error = True
+        elif shard_cursor is not None:
+            local_cursor = shard_cursor
 
-    if latest_rollout is not None and latest_rollout.is_file():
-        try:
-            with latest_rollout.open("rb") as src:
-                size = src.seek(0, os.SEEK_END)
-                boundary = _record_boundary(src, size)
-                latest_cursor = _source_cursor(src, latest_rollout, boundary)
-        except OSError:
-            latest_cursor = None
-
-    use_rpc = bool(rpc_messages) and len(rpc_messages) >= len(rollout_messages)
-    all_messages = rpc_messages if use_rpc else rollout_messages
-    source_backend = "app-server" if use_rpc else "rollout_files"
+    warnings: list[str] = []
+    if plain_shards and local_cursor is not None:
+        all_messages = rollout_messages
+        source_backend = "rollout_files"
+        latest_cursor = local_cursor
+        complete = (not has_compressed) and (not local_read_error)
+    else:
+        all_messages = rpc_messages
+        source_backend = "app-server" if (rpc_messages or rpc_meta is not None) else "rollout_files"
+        latest_cursor = None
+        complete = (not has_compressed) and rpc_complete and (not local_read_error)
+        warnings.append(
+            "No readable local rollout cursor is available; history is read-only preview and cannot be passed directly to sync or send."
+        )
     trimmed = _trim_messages_by_turns(all_messages, max_turns=args.turns, max_messages=args.max_messages)
 
     cwd = (
@@ -3597,10 +3837,13 @@ def cmd_history(args: argparse.Namespace) -> int:
     if isinstance(rpc_title, str) and rpc_title.strip() and not meta_sum["title"]:
         meta_sum["title"] = rpc_title.strip()
 
-    complete = not has_compressed
-    warning = None
     if has_compressed:
-        warning = "Older compressed (.jsonl.zst) history exists; returned messages cover readable records only."
+        warnings.append("Older compressed (.jsonl.zst) history exists; returned messages cover readable records only.")
+    if source_backend == "app-server" and not rpc_complete:
+        warnings.append("App Server turn pagination did not complete; older turns may be omitted.")
+    if local_read_error:
+        warnings.append("One or more local rollout shards could not be read cleanly.")
+    warning = " ".join(warnings) if warnings else None
 
     _emit_json({
         "status": "ok",
@@ -3640,6 +3883,41 @@ def cmd_status(args: argparse.Namespace) -> int:
         _emit_json({"status": "error", "thread_id": thread_id, "error": str(exc)})
         return 2
 
+    codex_exe = find_codex_exe(args.codex_bin)
+    has_tag = args.tag is not None
+    queue_only = (not has_tag) and bool(args.queue_id)
+
+    if queue_only:
+        queue_probe_state, matched_queue_entry = _probe_queue_list(
+            codex_exe,
+            codex_home,
+            thread_id,
+            queue_id=args.queue_id,
+            tag=None,
+            timeout_sec=args.timeout,
+        )
+        delivery_state = "queued" if matched_queue_entry is not None else "pending_or_unknown"
+        _emit_json({
+            "status": delivery_state,
+            "delivery_state": delivery_state,
+            "thread_id": thread_id,
+            "correlation_id": None,
+            "queue_id": args.queue_id,
+            "queue_probe": queue_probe_state,
+            "queue_entry_found": matched_queue_entry is not None,
+            "target_seen": False,
+            "rollout_path": None,
+            "end_offset": None,
+            "resume_state": None,
+            "gap": False,
+            "gaps": [],
+            "blocked": False,
+            "relocated": False,
+            "note": "Queue-ID-only check does not scan unrelated rollout turns; supply --tag to match a specific rollout turn.",
+        })
+        return 0
+
+    explicit_offset = args.offset
     path_arg = sync_cursor["path"] if sync_cursor is not None else args.path
     initial_gaps: list[dict] = []
     relocated = False
@@ -3656,9 +3934,38 @@ def cmd_status(args: argparse.Namespace) -> int:
             relocated = rollout_path is not None
     else:
         shards = _all_plain_rollouts_for_thread(sessions_dir, thread_id)
-        rollout_path = shards[0] if (shards and args.offset == 0 and args.tag) else find_rollout_for_thread(sessions_dir, thread_id)
+        use_earliest = shards and (explicit_offset is None or explicit_offset == 0)
+        rollout_path = shards[0] if use_earliest else find_rollout_for_thread(sessions_dir, thread_id)
 
     if rollout_path is None or not rollout_path.exists():
+        if has_tag and not initial_gaps:
+            queue_probe_state, matched_queue_entry = _probe_queue_list(
+                codex_exe,
+                codex_home,
+                thread_id,
+                queue_id=args.queue_id,
+                tag=args.tag,
+                timeout_sec=args.timeout,
+            )
+            if matched_queue_entry is not None:
+                _emit_json({
+                    "status": "queued",
+                    "delivery_state": "queued",
+                    "thread_id": thread_id,
+                    "correlation_id": args.tag,
+                    "queue_id": args.queue_id,
+                    "queue_probe": queue_probe_state,
+                    "queue_entry_found": True,
+                    "target_seen": False,
+                    "rollout_path": None,
+                    "end_offset": None,
+                    "resume_state": None,
+                    "gap": False,
+                    "gaps": [],
+                    "blocked": False,
+                    "relocated": False,
+                })
+                return 0
         compressed = find_compressed_rollout_for_thread(sessions_dir, thread_id)
         _emit_json({
             "status": "compressed" if compressed else ("gap" if initial_gaps else "not_found"),
@@ -3708,9 +4015,10 @@ def cmd_status(args: argparse.Namespace) -> int:
                     })
                     return 2
             else:
-                requested = size if args.offset < 0 else min(args.offset, size)
+                eff_offset = 0 if explicit_offset is None else explicit_offset
+                requested = size if eff_offset < 0 else min(eff_offset, size)
                 start_offset = _record_boundary(source, requested)
-                if args.offset > size:
+                if eff_offset > size:
                     initial_gaps.append(_rollout_gap("offset_past_eof", rollout_path))
     except OSError as exc:
         _emit_json({"status": "error", "thread_id": thread_id, "rollout_path": str(rollout_path), "error": str(exc)})
@@ -3718,6 +4026,63 @@ def cmd_status(args: argparse.Namespace) -> int:
 
     parser = IncrementalParser(thread_id, rollout_path, start_offset, args.tag)
     gaps = list(initial_gaps)
+
+    if not has_tag:
+        # Unfiltered status reports the latest observed turn across all readable shards.
+        last_terminal: dict | None = None
+        scan_blocked = False
+        while True:
+            term, scan_blocked = _advance_watch(parser, sessions_dir, gaps)
+            if term is None:
+                break
+            last_terminal = term
+            parser.last_final_answer = None
+            parser.diagnostics = []
+        if parser.active_turn_id is not None:
+            _emit_json({
+                "status": "in_progress",
+                "delivery_state": "in_progress",
+                "thread_id": thread_id,
+                "correlation_id": None,
+                "queue_id": None,
+                "target_seen": True,
+                "turn_id": parser.active_turn_id,
+                "rollout_path": str(parser.path),
+                "end_offset": parser.offset,
+                "resume_state": parser.resume_state(),
+                "gap": bool(gaps),
+                "gaps": gaps,
+                "blocked": bool(blocked or scan_blocked),
+                "relocated": relocated,
+            })
+            return 0
+        if last_terminal is not None:
+            last_terminal["queue_id"] = None
+            last_terminal["delivery_state"] = last_terminal.get("status")
+            last_terminal["gap"] = bool(gaps)
+            last_terminal["gaps"] = gaps
+            last_terminal["blocked"] = bool(blocked or scan_blocked)
+            if relocated:
+                last_terminal["relocated"] = True
+            _emit_json(last_terminal)
+            return 0 if last_terminal.get("status") == "completed" else 1
+        _emit_json({
+            "status": "pending_or_unknown",
+            "delivery_state": "pending_or_unknown",
+            "thread_id": thread_id,
+            "correlation_id": None,
+            "queue_id": None,
+            "target_seen": False,
+            "rollout_path": str(parser.path),
+            "end_offset": parser.offset,
+            "resume_state": parser.resume_state(),
+            "gap": bool(gaps),
+            "gaps": gaps,
+            "blocked": bool(blocked or scan_blocked),
+            "relocated": relocated,
+        })
+        return 0
+
     terminal_result, scan_blocked = _advance_watch(parser, sessions_dir, gaps)
     if terminal_result is not None:
         terminal_result["queue_id"] = args.queue_id
@@ -3746,34 +4111,14 @@ def cmd_status(args: argparse.Namespace) -> int:
         })
         return 0
 
-    # Target tag has not appeared in rollout yet; optionally probe experimental thread/queue/list.
-    queue_probe_state = "not_checked"
-    matched_queue_entry = None
-    codex_exe = find_codex_exe(args.codex_bin)
-    if codex_exe is not None and (args.queue_id or args.tag):
-        rpc = _call_app_server_readonly(
-            codex_exe,
-            codex_home,
-            [("thread/queue/list", {"threadId": thread_id})],
-            timeout_sec=args.timeout,
-        )
-        q_res = rpc.get("thread/queue/list")
-        if isinstance(q_res, dict):
-            queue_probe_state = "checked"
-            entries = q_res.get("items") or q_res.get("entries") or q_res.get("queue") or q_res.get("data") or []
-            if isinstance(entries, list):
-                marker = _format_bridge_tag(args.tag) if args.tag else None
-                for entry in entries:
-                    if not isinstance(entry, dict):
-                        continue
-                    eid = entry.get("id") or entry.get("queueId") or entry.get("queue_id")
-                    msg_text = str(entry.get("message") or entry.get("text") or "")
-                    if (args.queue_id and eid == args.queue_id) or (marker and marker in msg_text):
-                        matched_queue_entry = entry
-                        break
-        else:
-            queue_probe_state = "unsupported"
-
+    queue_probe_state, matched_queue_entry = _probe_queue_list(
+        codex_exe,
+        codex_home,
+        thread_id,
+        queue_id=args.queue_id,
+        tag=args.tag,
+        timeout_sec=args.timeout,
+    )
     delivery_state = "queued" if matched_queue_entry is not None else "pending_or_unknown"
     _emit_json({
         "status": delivery_state,
@@ -4040,7 +4385,8 @@ def _load_sync_cursor_arg(args: argparse.Namespace) -> dict | None:
         raise ValueError("Invalid rollout cursor JSON.")
     if getattr(args, "path", None) is not None and _norm_path(args.path) != _norm_path(parsed["path"]):
         raise ValueError("path conflicts with cursor")
-    if getattr(args, "offset", -1) >= 0 and args.offset != parsed["offset"]:
+    offset_val = getattr(args, "offset", None)
+    if offset_val is not None and offset_val >= 0 and offset_val != parsed["offset"]:
         raise ValueError("offset conflicts with cursor")
     return parsed
 
@@ -4197,6 +4543,8 @@ def _run_watch(
                         }
             if relocated or saved_cursor is None or saved_cursor.get("file_id") is None:
                 state = {**(state or {}), "cursor": _source_cursor(source, rollout_path, start_offset)}
+            else:
+                state = {**(state or {}), "cursor": saved_cursor}
         if sys.platform == "win32":
             watch = watch_rollout_windows
         elif sys.platform.startswith("linux"):
@@ -4238,14 +4586,85 @@ def cmd_watch(args: argparse.Namespace) -> int:
     return rc
 
 
-def _count_unseen_human_messages(path: Path, start_offset: int, thread_id: str) -> int:
-    msgs: list[dict] = []
-    _sync_single_file(path, start_offset, 64, msgs, thread_id=thread_id)
-    return sum(1 for msg in msgs if msg.get("origin") == "desktop_or_human")
+def _inspect_rollout_since_cursor(
+    sessions_dir: Path,
+    thread_id: str,
+    start_path: Path,
+    start_offset: int,
+    start_cursor: dict | None = None,
+) -> tuple[bool, list[dict], int]:
+    """Walk all shards from start_path/start_offset once to detect any gap or unseen human messages."""
+    cur_path = start_path
+    cur_offset = max(0, start_offset)
+    cur_cursor = start_cursor
+    gaps: list[dict] = []
+    blocked = False
+    unseen_human = 0
+    seen_paths: set[str] = set()
+
+    while True:
+        key = _norm_path(cur_path)
+        if key in seen_paths:
+            break
+        seen_paths.add(key)
+
+        messages: list[dict] = []
+        _, _, truncated, partial, _, read_error = _sync_single_file(
+            cur_path,
+            cur_offset,
+            0,
+            messages,
+            thread_id=thread_id,
+            cursor=cur_cursor,
+        )
+        if truncated:
+            gap = _rollout_gap("rollout_changed", cur_path)
+            if gap not in gaps:
+                gaps.append(gap)
+            blocked = True
+        unseen_human += sum(1 for m in messages if m.get("origin") == "desktop_or_human")
+
+        missing = not cur_path.is_file()
+        if read_error:
+            gap = _rollout_gap("rollout_missing" if missing else read_error, cur_path)
+            if gap not in gaps:
+                gaps.append(gap)
+            if not missing:
+                blocked = True
+                break
+
+        successor, found_gaps, succ_blocked = _scan_rollout_successor(
+            sessions_dir, thread_id, cur_path, current_missing=missing
+        )
+        for gap in found_gaps:
+            if gap not in gaps:
+                gaps.append(gap)
+        if succ_blocked:
+            blocked = True
+        if partial and not missing:
+            if successor is not None:
+                blocked = True
+            break
+        if successor is None:
+            if missing:
+                blocked = True
+            break
+        cur_path = successor
+        cur_offset = 0
+        cur_cursor = None
+
+    has_gap = blocked or bool(gaps)
+    return has_gap, gaps, unseen_human
 
 
 def cmd_send(args: argparse.Namespace) -> int:
     args.tag = args.tag or uuid.uuid4().hex
+    codex_home = Path(_expand_and_clean_path(args.codex_home))
+    sessions_dir = (
+        Path(_expand_and_clean_path(args.sessions_dir))
+        if args.sessions_dir
+        else default_sessions_dir(codex_home)
+    )
     response = {
         "thread_id": args.thread,
         "correlation_id": args.tag,
@@ -4270,9 +4689,10 @@ def cmd_send(args: argparse.Namespace) -> int:
     ready_parser = None
     resync_reason = None
     unseen_human_count = 0
+    inspect_gaps: list[dict] = []
 
     def dispatch(parser: IncrementalParser, deadline: float | None, blocked: bool) -> bool:
-        nonlocal queue_result, queue_rc, ready_parser, resync_reason, unseen_human_count
+        nonlocal queue_result, queue_rc, ready_parser, resync_reason, unseen_human_count, inspect_gaps
         ready_parser = parser
         if parser.target_seen:
             queue_result = {
@@ -4281,20 +4701,33 @@ def cmd_send(args: argparse.Namespace) -> int:
                 "error": "The tag is already in this rollout. Continue it with watch.",
             }
             return False
-        if blocked:
+        if blocked or parser.source_truncated:
             resync_reason = "rollout_gap"
             queue_result = {
                 "status": "not_attempted",
                 "enqueued": False,
-                "error": "The rollout is blocked. Resolve the gap before sending.",
+                "error": "The rollout changed or is blocked. Resolve the gap before sending.",
             }
             return False
         if check_unseen_human:
-            origin_path = Path(sync_cursor["path"]) if sync_cursor is not None else parser.path
-            origin_offset = sync_cursor["offset"] if sync_cursor is not None else max(0, args.offset)
-            unseen = _count_unseen_human_messages(origin_path, origin_offset, args.thread)
-            if unseen == 0 and _norm_path(parser.path) != _norm_path(origin_path):
-                unseen = _count_unseen_human_messages(parser.path, 0, args.thread)
+            origin_path = Path(sync_cursor["path"]) if sync_cursor is not None else parser.initial_path
+            origin_offset = sync_cursor["offset"] if sync_cursor is not None else parser.initial_offset
+            has_gap, found_gaps, unseen = _inspect_rollout_since_cursor(
+                sessions_dir,
+                args.thread,
+                origin_path,
+                origin_offset,
+                start_cursor=sync_cursor,
+            )
+            inspect_gaps = found_gaps
+            if has_gap:
+                resync_reason = "rollout_gap"
+                queue_result = {
+                    "status": "not_attempted",
+                    "enqueued": False,
+                    "error": "Rollout changed, rotated across a compressed shard, or has a gap since the supplied cursor. Run sync before sending.",
+                }
+                return False
             if unseen > 0:
                 unseen_human_count = unseen
                 resync_reason = "unseen_human_messages"
@@ -4327,6 +4760,13 @@ def cmd_send(args: argparse.Namespace) -> int:
     response.update(watched)
     response["correlation_id"] = args.tag
     response["queue"] = queue_result
+    if inspect_gaps:
+        merged_gaps = list(response.get("gaps") or [])
+        for g in inspect_gaps:
+            if g not in merged_gaps:
+                merged_gaps.append(g)
+        response["gaps"] = merged_gaps
+        response["gap"] = True
     if queue_result is None:
         if watched.get("target_seen"):
             response.update(
@@ -4344,6 +4784,9 @@ def cmd_send(args: argparse.Namespace) -> int:
                 unseen_human_messages=unseen_human_count,
                 error=queue_result.get("error"),
             )
+            if resync_reason == "rollout_gap":
+                response["gap"] = True
+                response["blocked"] = True
             rc = 2
         elif queue_result["enqueued"] is False:
             response.update(status="error", error=queue_result.get("error"))
@@ -4474,7 +4917,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--tag", type=_tag_argument, default=None, help="Correlation tag to inspect")
     p_status.add_argument("--queue-id", default=None, help="Optional queue receipt ID returned by queue or send")
     p_status.add_argument("--path", default=None)
-    p_status.add_argument("--offset", type=int, default=0)
+    p_status.add_argument("--offset", type=int, default=None)
     status_cursor = p_status.add_mutually_exclusive_group()
     status_cursor.add_argument("--cursor", help="Cursor JSON returned by find or sync")
     status_cursor.add_argument("--cursor-file", help="UTF-8 file containing cursor JSON from find or sync")
