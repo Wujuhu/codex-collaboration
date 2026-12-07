@@ -6,6 +6,8 @@ Subcommands:
   open-project  Create (if needed) and request Codex Desktop to open/register a workspace project.
   new           Start a new local Codex thread (under a project or as a projectless Recent chat).
   rename        Rename a local Codex thread via official `thread/name/set` without acquiring its writer lock.
+  status        Diagnose a single delivery/turn status without mutating Codex state or taking a writer lock.
+  history       Read recent turns and metadata for an existing thread by ID (with multi-shard fallback).
   list          List recent local Codex threads (filtering out internal subagents by default).
   find          Locate local rollout history and return a complete-line cursor for plain JSONL.
   sync          Incrementally read newly appended user/assistant messages with exact byte-cursor commits.
@@ -761,15 +763,38 @@ def _indexed_timestamp(value: str) -> float:
     return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
 
 
+def _extract_first_user_preview(path: Path, max_lines: int = 80) -> str | None:
+    try:
+        with path.open("rb") as f:
+            for _ in range(max_lines):
+                raw = f.readline()
+                if not raw:
+                    break
+                msg = _sync_message(raw)
+                if msg and msg.get("role") == "user":
+                    text = (msg.get("text") or "").strip()
+                    if text:
+                        compact = " ".join(text.split())
+                        return compact[:160]
+    except OSError:
+        return None
+    return None
+
+
 def list_recent_threads(
     sessions_dir: Path,
     limit: int,
     include_subagents: bool = False,
     cwd_filter: str | None = None,
     codex_home: Path | None = None,
-) -> list[dict]:
+    search: str | None = None,
+    skip: int = 0,
+    return_has_more: bool = False,
+):
     if limit <= 0 or not sessions_dir.exists():
-        return []
+        return ([], False) if return_has_more else []
+    skip = max(0, skip)
+    search_needle = " ".join(search.split()).casefold() if isinstance(search, str) and search.strip() else None
 
     files = [
         p for p in sessions_dir.rglob("rollout-*.jsonl*")
@@ -874,16 +899,35 @@ def list_recent_threads(
         ))
     ranked.sort(key=lambda row: row[0], reverse=True)
     seen_ids: set[str] = set()
-    items: list[dict] = []
+    matched: list[dict] = []
     for _, item in ranked:
         key = item["thread_id"].casefold()
         if key in seen_ids:
             continue
         seen_ids.add(key)
-        items.append(item)
-        if len(items) >= limit:
+        if search_needle:
+            haystack = " ".join(
+                str(part)
+                for part in (
+                    item.get("title") or "",
+                    item.get("project_name") or "",
+                    item.get("cwd") or "",
+                    item.get("thread_id") or "",
+                )
+            ).casefold()
+            if search_needle not in haystack:
+                preview = None
+                if not item["compressed"]:
+                    preview = _extract_first_user_preview(Path(item["rollout_path"]))
+                if not preview or search_needle not in preview.casefold():
+                    continue
+                item["preview"] = preview
+        matched.append(item)
+        if len(matched) > skip + limit:
             break
-    return items
+    has_more = len(matched) > skip + limit
+    items = matched[skip : skip + limit]
+    return (items, has_more) if return_has_more else items
 
 
 def extract_message_text(payload: dict) -> str | None:
@@ -2152,6 +2196,33 @@ def _run_new_via_app_server(
     title_applied: bool | None = None
     title_error: str | None = None
 
+    def _try_apply_title(until: float | None) -> None:
+        nonlocal title_applied, title_error
+        if not title or not thread_id or title_applied is not None:
+            return
+        if proc.poll() is not None or stream_closed:
+            return
+        has_rollout = bool(rollout_hint and Path(rollout_hint).is_file()) or (
+            find_rollout_for_thread(sessions_dir, thread_id) is not None
+        )
+        if not has_rollout and terminal != "completed":
+            return
+        try:
+            _request(6, "thread/name/set", {"threadId": thread_id, "name": title}, until)
+            title_applied = True
+        except _AppServerRpcError as exc:
+            title_applied = False
+            title_error = str(exc)
+            diagnostics.append(title_error)
+        except (TimeoutError, EOFError) as exc:
+            title_applied = None
+            title_error = str(exc)
+            diagnostics.append(title_error)
+        except (OSError, RuntimeError, ValueError) as exc:
+            title_applied = False
+            title_error = str(exc)
+            diagnostics.append(title_error)
+
     def _agent_reply(item: object) -> str | None:
         if isinstance(item, dict) and item.get("type") in ("agentMessage", "agent_message"):
             text = item.get("text")
@@ -2293,18 +2364,12 @@ def _run_new_via_app_server(
         early_notifications.clear()
         while terminal is None:
             _accept_notification(_receive(deadline), deadline)
-        if title and thread_id and terminal == "completed" and proc.poll() is None and not stream_closed:
+        if title and thread_id and terminal == "completed":
             name_until = (
                 None if deadline is None
                 else max(min(deadline, time.monotonic() + 3.0), time.monotonic() + 2.0)
             )
-            try:
-                _request(6, "thread/name/set", {"threadId": thread_id, "name": title}, name_until)
-                title_applied = True
-            except (TimeoutError, _AppServerRpcError, EOFError, OSError, RuntimeError, ValueError) as exc:
-                title_applied = False
-                title_error = str(exc)
-                diagnostics.append(title_error)
+            _try_apply_title(name_until)
     except TimeoutError:
         timed_out = True
     except _AppServerRpcError as exc:
@@ -2330,6 +2395,8 @@ def _run_new_via_app_server(
                 except (_AppServerRpcError, EOFError, OSError, RuntimeError, ValueError) as exc:
                     interrupt_status = "unconfirmed"
                     diagnostics.append(str(exc))
+            if title and title_applied is None:
+                _try_apply_title(time.monotonic() + 1.5)
             try:
                 result = _request(5, "thread/unsubscribe", {"threadId": thread_id}, time.monotonic() + 1.0)
                 status = result.get("status")
@@ -2394,6 +2461,8 @@ def _run_new_via_app_server(
         warnings.append(f"App Server unsubscribe status: {unsubscribe_status}.")
     if title and title_applied is False:
         warnings.append(f"Thread title could not be applied: {title_error or 'unknown error'}.")
+    elif title and thread_id and title_applied is None and title_error:
+        warnings.append(f"Thread title confirmation was not received: {title_error}.")
     stderr_text = bytes(stderr_tail).decode("utf-8", errors="replace")
     error = protocol_error
     if timed_out:
@@ -2782,11 +2851,14 @@ def _run_rename_via_app_server(
                 continue
             if "error" in msg and msg["error"] is not None:
                 raise _AppServerRpcError(method, msg["error"])
-            result = msg.get("result")
-            return result if isinstance(result, dict) else {}
+            if "result" not in msg or not isinstance(msg["result"], dict):
+                raise ValueError(f"{method} returned no valid JSON-RPC result")
+            return msg["result"]
 
-    renamed = False
+    renamed: bool | None = False
+    rename_sent = False
     timed_out = False
+    eof_after_send = False
     error: str | None = None
     workers = [
         threading.Thread(target=reader, daemon=True)
@@ -2802,12 +2874,20 @@ def _run_rename_via_app_server(
         }, deadline)
         _send_rpc({"method": "initialized", "params": {}}, deadline)
         # Call thread/name/set directly without thread/resume so we never acquire the thread writer lock.
+        rename_sent = True
         _request(2, "thread/name/set", {"threadId": thread_id, "name": title}, deadline)
         renamed = True
     except TimeoutError:
         timed_out = True
-    except (_AppServerRpcError, EOFError, OSError, RuntimeError, ValueError) as exc:
+        renamed = None if rename_sent else False
+    except EOFError as exc:
         error = str(exc)
+        if rename_sent:
+            eof_after_send = True
+            renamed = None
+    except (_AppServerRpcError, OSError, RuntimeError, ValueError) as exc:
+        error = str(exc)
+        renamed = False
     finally:
         if workers[-1] in started:
             outgoing.put(None)
@@ -2838,13 +2918,23 @@ def _run_rename_via_app_server(
         return 1, {
             **base,
             "status": "timeout",
-            "renamed": False,
+            "renamed": renamed,
             "process_exited": process_exited,
             "error": f"Codex App Server timed out after {timeout_sec}s while renaming thread.",
             "stderr_tail": stderr_text[-1000:],
             "returncode": proc.returncode,
         }
-    if error is not None or not renamed:
+    if eof_after_send:
+        return 1, {
+            **base,
+            "status": "uncertain",
+            "renamed": None,
+            "process_exited": process_exited,
+            "error": error or "Codex App Server closed before confirming thread/name/set.",
+            "stderr_tail": stderr_text[-1000:],
+            "returncode": proc.returncode,
+        }
+    if error is not None or renamed is not True:
         return 1, {
             **base,
             "status": "error",
@@ -3135,6 +3225,576 @@ def cmd_sync(args: argparse.Namespace) -> int:
     return 0
 
 
+def _call_app_server_readonly(
+    codex_exe: Path,
+    codex_home: Path,
+    calls: list[tuple[str, dict]],
+    timeout_sec: float = 10.0,
+) -> dict[str, dict | None]:
+    """Run short-lived read-only JSON-RPC queries without thread/resume or writer locks."""
+    results: dict[str, dict | None] = {method: None for method, _ in calls}
+    if not calls or not _supports_app_server_stdio(codex_exe):
+        return results
+    env = os.environ.copy()
+    env["CODEX_HOME"] = str(codex_home)
+    deadline = time.monotonic() + timeout_sec if timeout_sec > 0 else None
+    try:
+        proc = subprocess.Popen(
+            [str(codex_exe), "app-server", "--listen", "stdio://"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+    except OSError:
+        return results
+
+    incoming = queue_mod.Queue(maxsize=64)
+    outgoing = queue_mod.Queue()
+    stop_reading = threading.Event()
+
+    def _close_pipe(pipe) -> None:
+        if pipe is not None:
+            try:
+                pipe.close()
+            except (OSError, ValueError, AttributeError):
+                pass
+
+    def _read_stdout() -> None:
+        try:
+            for raw in iter(proc.stdout.readline, b""):
+                if stop_reading.is_set():
+                    break
+                try:
+                    msg = json.loads(raw.decode("utf-8"))
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(msg, dict) and "id" in msg:
+                    while not stop_reading.is_set():
+                        try:
+                            incoming.put(msg, timeout=0.1)
+                            break
+                        except queue_mod.Full:
+                            continue
+        except (OSError, ValueError):
+            pass
+        finally:
+            _close_pipe(proc.stdout)
+            try:
+                incoming.put(None, timeout=0.1)
+            except queue_mod.Full:
+                pass
+
+    def _drain_stderr() -> None:
+        try:
+            for _ in iter(lambda: proc.stderr.read(4096), b""):
+                pass
+        except (OSError, ValueError):
+            pass
+        finally:
+            _close_pipe(proc.stderr)
+
+    def _write_stdin() -> None:
+        try:
+            while True:
+                req = outgoing.get()
+                if req is None:
+                    break
+                data, sent = req
+                try:
+                    proc.stdin.write(data)
+                    proc.stdin.flush()
+                except (OSError, ValueError) as exc:
+                    sent.put(exc)
+                    break
+                sent.put(None)
+        finally:
+            _close_pipe(proc.stdin)
+
+    def _get(channel, until):
+        if until is None:
+            return channel.get()
+        remaining = until - time.monotonic()
+        while remaining > 0:
+            try:
+                return channel.get(timeout=min(remaining, threading.TIMEOUT_MAX))
+            except queue_mod.Empty:
+                remaining = until - time.monotonic()
+        raise TimeoutError("deadline expired")
+
+    def _send(payload: dict, until: float | None) -> None:
+        sent = queue_mod.Queue(maxsize=1)
+        outgoing.put(((json.dumps(payload, ensure_ascii=True) + "\n").encode("utf-8"), sent))
+        fail = _get(sent, until)
+        if fail is not None:
+            raise RuntimeError(str(fail))
+
+    def _req(req_id: int, method: str, params: dict, until: float | None) -> dict:
+        _send({"id": req_id, "method": method, "params": params}, until)
+        while True:
+            msg = _get(incoming, until)
+            if msg is None:
+                raise EOFError("stdout closed")
+            if "method" in msg:
+                if "id" in msg:
+                    _send({"id": msg["id"], "error": {"code": -32601, "message": "unsupported"}}, until)
+                continue
+            if msg.get("id") != req_id:
+                continue
+            if "error" in msg and msg["error"] is not None:
+                raise _AppServerRpcError(method, msg["error"])
+            res = msg.get("result")
+            if not isinstance(res, dict):
+                raise ValueError("invalid JSON-RPC result")
+            return res
+
+    workers = [
+        threading.Thread(target=fn, daemon=True)
+        for fn in (_read_stdout, _drain_stderr, _write_stdin)
+    ]
+    started = []
+    try:
+        for w in workers:
+            w.start()
+            started.append(w)
+        _req(1, "initialize", {"clientInfo": {"name": "codex-bridge", "title": "Codex Bridge", "version": "1.0.0"}}, deadline)
+        _send({"method": "initialized", "params": {}}, deadline)
+        next_id = 2
+        for method, params in calls:
+            try:
+                results[method] = _req(next_id, method, params, deadline)
+            except _AppServerRpcError:
+                results[method] = None
+            next_id += 1
+    except (TimeoutError, EOFError, OSError, RuntimeError, ValueError):
+        pass
+    finally:
+        if workers[-1] in started:
+            outgoing.put(None)
+        else:
+            _close_pipe(proc.stdin)
+        for action, wait in ((None, 0.8), (proc.terminate, 0.5), (proc.kill, 0.8)):
+            if action and proc.poll() is not None:
+                break
+            try:
+                if action:
+                    action()
+                proc.wait(timeout=wait)
+                break
+            except (subprocess.TimeoutExpired, OSError):
+                continue
+        stop_reading.set()
+        for w in started:
+            w.join(0.2)
+    return results
+
+
+def _thread_metadata_summary(codex_home: Path, thread_id: str, cwd: str | None = None) -> dict:
+    index = _read_session_index(codex_home)
+    entry = index.get(thread_id.casefold(), {})
+    title = entry.get("thread_name")
+    title = title.strip() or None if isinstance(title, str) else None
+    updated_at = entry.get("updated_at") if isinstance(entry.get("updated_at"), str) else None
+
+    state_data, state_status, _ = load_global_state(codex_home)
+    proj_name = None
+    proj_id = None
+    membership = "unknown"
+    if state_status == "ok" and state_data is not None:
+        projects, _ = parse_codex_projects_from_state(state_data)
+        by_id = {p["id"]: p["name"] for p in projects}
+        by_root = {_norm_path(rp): p["name"] for p in projects for rp in (p.get("root_paths") or [])}
+        tpa, pl = _project_thread_state(state_data)
+        membership, proj_id = _project_membership(thread_id, tpa, pl)
+        if membership == "project":
+            proj_name = by_id.get(proj_id)
+        elif membership == "unknown" and cwd:
+            proj_name = by_root.get(_norm_path(cwd))
+    return {
+        "title": title,
+        "updated_at": updated_at,
+        "project_name": proj_name,
+        "project_id": proj_id,
+        "project_membership": membership,
+    }
+
+
+def _extract_app_server_turns_messages(turns_payload: dict | None) -> list[dict]:
+    if not isinstance(turns_payload, dict):
+        return []
+    turns = turns_payload.get("turns") or turns_payload.get("data") or []
+    if not isinstance(turns, list):
+        return []
+    out: list[dict] = []
+    for turn in turns:
+        if not isinstance(turn, dict):
+            continue
+        items = turn.get("items") or []
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            itype = item.get("type")
+            if itype in ("userMessage", "user_message"):
+                content = item.get("content")
+                if isinstance(content, list):
+                    parts = [c.get("text", "") for c in content if isinstance(c, dict) and isinstance(c.get("text"), str)]
+                    raw_text = "\n".join(p for p in parts if p).strip()
+                else:
+                    raw_text = (item.get("text") or "").strip() if isinstance(item.get("text"), str) else ""
+                if not raw_text or _is_system_wrapper_user_text(raw_text):
+                    continue
+                clean, tag = _strip_bridge_tag(raw_text)
+                out.append({
+                    "role": "user",
+                    "origin": "bridge" if tag else "desktop_or_human",
+                    "correlation_id": tag,
+                    "text": clean.strip() if tag else raw_text,
+                    "turn_id": turn.get("id"),
+                })
+            elif itype in ("agentMessage", "agent_message"):
+                text = (item.get("text") or "").strip() if isinstance(item.get("text"), str) else ""
+                if text:
+                    out.append({
+                        "role": "assistant",
+                        "origin": "codex",
+                        "tag": None,
+                        "text": text,
+                        "turn_id": turn.get("id"),
+                    })
+    return out
+
+
+def _trim_messages_by_turns(messages: list[dict], max_turns: int, max_messages: int) -> list[dict]:
+    selected = messages
+    if max_turns > 0:
+        user_indices = [idx for idx, m in enumerate(selected) if m.get("role") == "user"]
+        if len(user_indices) > max_turns:
+            selected = selected[user_indices[-max_turns]:]
+    if max_messages > 0 and len(selected) > max_messages:
+        selected = selected[-max_messages:]
+    return selected
+
+
+def _all_plain_rollouts_for_thread(sessions_dir: Path, thread_id: str) -> list[Path]:
+    if not sessions_dir.exists():
+        return []
+    found: list[Path] = []
+    for p in sessions_dir.rglob(f"*{thread_id}*.jsonl"):
+        if not p.is_file():
+            continue
+        ok, _ = _validate_rollout_thread(p, thread_id)
+        if ok:
+            found.append(p)
+    found.sort(key=_rollout_selection_key)
+    return found
+
+
+def cmd_history(args: argparse.Namespace) -> int:
+    codex_home = Path(_expand_and_clean_path(args.codex_home))
+    sessions_dir = (
+        Path(_expand_and_clean_path(args.sessions_dir))
+        if args.sessions_dir
+        else default_sessions_dir(codex_home)
+    )
+    thread_id = args.thread.strip()
+    if not thread_id:
+        _emit_json({"status": "error", "error": "Thread ID must not be empty."})
+        return 2
+
+    codex_exe = find_codex_exe(args.codex_bin)
+    plain_shards = _all_plain_rollouts_for_thread(sessions_dir, thread_id)
+    compressed_path = find_compressed_rollout_for_thread(sessions_dir, thread_id)
+    has_compressed = compressed_path is not None
+
+    rpc_meta: dict | None = None
+    rpc_messages: list[dict] = []
+    if codex_exe is not None and not getattr(args, "rollout_only", False):
+        rpc = _call_app_server_readonly(
+            codex_exe,
+            codex_home,
+            [
+                ("thread/read", {"threadId": thread_id, "includeTurns": True}),
+                ("thread/turns/list", {"threadId": thread_id}),
+            ],
+            timeout_sec=args.timeout,
+        )
+        read_res = rpc.get("thread/read")
+        if isinstance(read_res, dict):
+            th = read_res.get("thread") if isinstance(read_res.get("thread"), dict) else read_res
+            if isinstance(th, dict):
+                rpc_meta = th
+                rpc_messages = _extract_app_server_turns_messages(th)
+        if not rpc_messages:
+            rpc_messages = _extract_app_server_turns_messages(rpc.get("thread/turns/list"))
+
+    if not plain_shards and not rpc_messages:
+        if has_compressed:
+            meta_sum = _thread_metadata_summary(codex_home, thread_id)
+            _emit_json({
+                "status": "compressed",
+                "thread_id": thread_id,
+                **meta_sum,
+                "compressed_path": str(compressed_path),
+                "complete": False,
+                "messages": [],
+                "cursor": None,
+                "hint": "Thread history is compressed (.jsonl.zst). Open it in Codex App or run `codex resume` to materialize plain text.",
+            })
+            return 2
+        _emit_json({
+            "status": "not_found",
+            "thread_id": thread_id,
+            "sessions_dir": str(sessions_dir),
+            "complete": False,
+            "messages": [],
+            "cursor": None,
+        })
+        return 2
+
+    rollout_messages: list[dict] = []
+    rollout_cwd: str | None = None
+    rollout_source = None
+    latest_cursor = None
+    latest_rollout = plain_shards[-1] if plain_shards else None
+    for shard in plain_shards:
+        meta = read_session_meta(shard)
+        if meta:
+            if isinstance(meta.get("cwd"), str) and meta["cwd"]:
+                rollout_cwd = meta["cwd"]
+            if meta.get("source") is not None:
+                rollout_source = meta.get("source")
+        try:
+            _sync_single_file(shard, 0, 0, rollout_messages, thread_id=thread_id)
+        except OSError:
+            continue
+
+    if latest_rollout is not None and latest_rollout.is_file():
+        try:
+            with latest_rollout.open("rb") as src:
+                size = src.seek(0, os.SEEK_END)
+                boundary = _record_boundary(src, size)
+                latest_cursor = _source_cursor(src, latest_rollout, boundary)
+        except OSError:
+            latest_cursor = None
+
+    use_rpc = bool(rpc_messages) and len(rpc_messages) >= len(rollout_messages)
+    all_messages = rpc_messages if use_rpc else rollout_messages
+    source_backend = "app-server" if use_rpc else "rollout_files"
+    trimmed = _trim_messages_by_turns(all_messages, max_turns=args.turns, max_messages=args.max_messages)
+
+    cwd = (
+        rpc_meta.get("cwd")
+        if isinstance(rpc_meta, dict) and isinstance(rpc_meta.get("cwd"), str) and rpc_meta.get("cwd")
+        else rollout_cwd
+    )
+    meta_sum = _thread_metadata_summary(codex_home, thread_id, cwd=cwd)
+    rpc_title = (
+        rpc_meta.get("name") or rpc_meta.get("title")
+        if isinstance(rpc_meta, dict) else None
+    )
+    if isinstance(rpc_title, str) and rpc_title.strip() and not meta_sum["title"]:
+        meta_sum["title"] = rpc_title.strip()
+
+    complete = not has_compressed
+    warning = None
+    if has_compressed:
+        warning = "Older compressed (.jsonl.zst) history exists; returned messages cover readable records only."
+
+    _emit_json({
+        "status": "ok",
+        "thread_id": thread_id,
+        "source_backend": source_backend,
+        "complete": complete,
+        "warning": warning,
+        **meta_sum,
+        "cwd": cwd,
+        "source": (rpc_meta.get("source") if isinstance(rpc_meta, dict) and rpc_meta.get("source") is not None else rollout_source),
+        "shard_count": len(plain_shards),
+        "rollout_path": str(latest_rollout) if latest_rollout else None,
+        "total_messages": len(all_messages),
+        "returned_messages": len(trimmed),
+        "messages": trimmed,
+        "cursor": latest_cursor,
+        "codex_exe": str(codex_exe) if codex_exe else None,
+    })
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    codex_home = Path(_expand_and_clean_path(args.codex_home))
+    sessions_dir = (
+        Path(_expand_and_clean_path(args.sessions_dir))
+        if args.sessions_dir
+        else default_sessions_dir(codex_home)
+    )
+    thread_id = args.thread.strip()
+    if not thread_id:
+        _emit_json({"status": "error", "error": "Thread ID must not be empty."})
+        return 2
+
+    try:
+        sync_cursor = _load_sync_cursor_arg(args)
+    except (OSError, ValueError) as exc:
+        _emit_json({"status": "error", "thread_id": thread_id, "error": str(exc)})
+        return 2
+
+    path_arg = sync_cursor["path"] if sync_cursor is not None else args.path
+    initial_gaps: list[dict] = []
+    relocated = False
+    blocked = False
+    if path_arg:
+        cand = Path(_expand_and_clean_path(path_arg))
+        if cand.is_file():
+            rollout_path = cand
+        else:
+            rollout_path, gaps, blocked = _scan_rollout_successor(
+                sessions_dir, thread_id, cand, current_missing=True
+            )
+            initial_gaps = [_rollout_gap("rollout_missing", cand), *gaps]
+            relocated = rollout_path is not None
+    else:
+        shards = _all_plain_rollouts_for_thread(sessions_dir, thread_id)
+        rollout_path = shards[0] if (shards and args.offset == 0 and args.tag) else find_rollout_for_thread(sessions_dir, thread_id)
+
+    if rollout_path is None or not rollout_path.exists():
+        compressed = find_compressed_rollout_for_thread(sessions_dir, thread_id)
+        _emit_json({
+            "status": "compressed" if compressed else ("gap" if initial_gaps else "not_found"),
+            "thread_id": thread_id,
+            "correlation_id": args.tag,
+            "queue_id": args.queue_id,
+            "gap": bool(initial_gaps),
+            "gaps": initial_gaps,
+            "blocked": blocked,
+            **({"compressed_path": str(compressed)} if compressed else {}),
+        })
+        return 2
+
+    try:
+        with rollout_path.open("rb") as source:
+            meta = _session_meta_from_line(source.readline())
+            if not _meta_matches_thread(meta, thread_id):
+                actual_tid = (meta.get("id") or meta.get("session_id")) if meta else None
+                _emit_json({
+                    "status": "thread_mismatch",
+                    "thread_id": thread_id,
+                    "actual_thread_id": actual_tid,
+                    "rollout_path": str(rollout_path),
+                    "error": f"Rollout belongs to thread {actual_tid!r}, not {thread_id!r}.",
+                })
+                return 2
+            size = source.seek(0, os.SEEK_END)
+            if relocated:
+                start_offset = 0
+            elif sync_cursor is not None:
+                start_offset = sync_cursor["offset"]
+                if (
+                    start_offset > size
+                    or (start_offset > 0 and sync_cursor.get("file_id") is None)
+                    or (sync_cursor.get("file_id") is not None and not _rollout_cursor_matches(source, sync_cursor))
+                    or _record_boundary(source, start_offset) != start_offset
+                ):
+                    _emit_json({
+                        "status": "gap",
+                        "thread_id": thread_id,
+                        "correlation_id": args.tag,
+                        "queue_id": args.queue_id,
+                        "rollout_path": str(rollout_path),
+                        "gap": True,
+                        "gaps": [_rollout_gap("rollout_changed", rollout_path)],
+                        "blocked": True,
+                    })
+                    return 2
+            else:
+                requested = size if args.offset < 0 else min(args.offset, size)
+                start_offset = _record_boundary(source, requested)
+                if args.offset > size:
+                    initial_gaps.append(_rollout_gap("offset_past_eof", rollout_path))
+    except OSError as exc:
+        _emit_json({"status": "error", "thread_id": thread_id, "rollout_path": str(rollout_path), "error": str(exc)})
+        return 2
+
+    parser = IncrementalParser(thread_id, rollout_path, start_offset, args.tag)
+    gaps = list(initial_gaps)
+    terminal_result, scan_blocked = _advance_watch(parser, sessions_dir, gaps)
+    if terminal_result is not None:
+        terminal_result["queue_id"] = args.queue_id
+        terminal_result["delivery_state"] = terminal_result.get("status")
+        if relocated:
+            terminal_result["relocated"] = True
+        _emit_json(terminal_result)
+        return 0 if terminal_result.get("status") == "completed" else 1
+
+    if parser.target_seen:
+        _emit_json({
+            "status": "in_progress",
+            "delivery_state": "in_progress",
+            "thread_id": thread_id,
+            "correlation_id": args.tag,
+            "queue_id": args.queue_id,
+            "target_seen": True,
+            "turn_id": parser.target_turn_id or parser.active_turn_id,
+            "rollout_path": str(parser.path),
+            "end_offset": parser.offset,
+            "resume_state": parser.resume_state(),
+            "gap": bool(gaps),
+            "gaps": gaps,
+            "blocked": bool(blocked or scan_blocked),
+            "relocated": relocated,
+        })
+        return 0
+
+    # Target tag has not appeared in rollout yet; optionally probe experimental thread/queue/list.
+    queue_probe_state = "not_checked"
+    matched_queue_entry = None
+    codex_exe = find_codex_exe(args.codex_bin)
+    if codex_exe is not None and (args.queue_id or args.tag):
+        rpc = _call_app_server_readonly(
+            codex_exe,
+            codex_home,
+            [("thread/queue/list", {"threadId": thread_id})],
+            timeout_sec=args.timeout,
+        )
+        q_res = rpc.get("thread/queue/list")
+        if isinstance(q_res, dict):
+            queue_probe_state = "checked"
+            entries = q_res.get("items") or q_res.get("entries") or q_res.get("queue") or q_res.get("data") or []
+            if isinstance(entries, list):
+                marker = _format_bridge_tag(args.tag) if args.tag else None
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    eid = entry.get("id") or entry.get("queueId") or entry.get("queue_id")
+                    msg_text = str(entry.get("message") or entry.get("text") or "")
+                    if (args.queue_id and eid == args.queue_id) or (marker and marker in msg_text):
+                        matched_queue_entry = entry
+                        break
+        else:
+            queue_probe_state = "unsupported"
+
+    delivery_state = "queued" if matched_queue_entry is not None else "pending_or_unknown"
+    _emit_json({
+        "status": delivery_state,
+        "delivery_state": delivery_state,
+        "thread_id": thread_id,
+        "correlation_id": args.tag,
+        "queue_id": args.queue_id,
+        "queue_probe": queue_probe_state,
+        "queue_entry_found": matched_queue_entry is not None,
+        "target_seen": False,
+        "rollout_path": str(parser.path),
+        "end_offset": parser.offset,
+        "resume_state": parser.resume_state(),
+        "gap": bool(gaps),
+        "gaps": gaps,
+        "blocked": bool(blocked or scan_blocked),
+        "relocated": relocated,
+    })
+    return 0
+
+
 def cmd_list(args: argparse.Namespace) -> int:
     codex_home = Path(_expand_and_clean_path(args.codex_home))
     sessions_dir = (
@@ -3142,18 +3802,22 @@ def cmd_list(args: argparse.Namespace) -> int:
         if args.sessions_dir
         else default_sessions_dir(codex_home)
     )
-    items = list_recent_threads(
+    items, has_more = list_recent_threads(
         sessions_dir,
         args.limit,
         include_subagents=args.include_subagents,
         cwd_filter=args.cwd,
         codex_home=codex_home,
+        search=getattr(args, "search", None),
+        skip=getattr(args, "skip", 0),
+        return_has_more=True,
     )
     _emit_json(
         {
             "status": "ok",
             "sessions_dir": str(sessions_dir),
             "codex_exe": str(find_codex_exe(args.codex_bin) or ""),
+            "has_more": has_more,
             "threads": items,
         }
     )
@@ -3364,9 +4028,29 @@ def cmd_queue(args: argparse.Namespace) -> int:
     return rc
 
 
+def _load_sync_cursor_arg(args: argparse.Namespace) -> dict | None:
+    raw = getattr(args, "cursor", None)
+    cursor_file = getattr(args, "cursor_file", None)
+    if raw is None and cursor_file is None:
+        return None
+    if cursor_file is not None:
+        raw = Path(_expand_and_clean_path(cursor_file)).read_text(encoding="utf-8-sig")
+    parsed = json.loads(raw)
+    if not _valid_rollout_cursor(parsed):
+        raise ValueError("Invalid rollout cursor JSON.")
+    if getattr(args, "path", None) is not None and _norm_path(args.path) != _norm_path(parsed["path"]):
+        raise ValueError("path conflicts with cursor")
+    if getattr(args, "offset", -1) >= 0 and args.offset != parsed["offset"]:
+        raise ValueError("offset conflicts with cursor")
+    return parsed
+
+
 def _run_watch(
     args: argparse.Namespace,
     on_ready: Callable[[IncrementalParser, float | None, bool], bool] | None = None,
+    *,
+    sync_cursor: dict | None = None,
+    abort_on_gap: bool = False,
 ) -> tuple[int, dict]:
     codex_home = Path(_expand_and_clean_path(args.codex_home))
     sessions_dir = (
@@ -3376,7 +4060,7 @@ def _run_watch(
     )
 
     state = None
-    saved_cursor = None
+    saved_cursor = sync_cursor
     correlation_id = args.tag
     if args.resume_state is not None or args.resume_state_file is not None:
         try:
@@ -3430,6 +4114,18 @@ def _run_watch(
             )
             initial_gaps = [_rollout_gap("rollout_missing", cand), *gaps]
             relocated = rollout_path is not None
+            if abort_on_gap:
+                return 2, {
+                    "status": "resync_required",
+                    "thread_id": args.thread,
+                    "correlation_id": correlation_id,
+                    "rollout_path": str(rollout_path) if rollout_path else str(cand),
+                    "gap": True,
+                    "gaps": initial_gaps,
+                    "blocked": True,
+                    "reason": "rollout_gap",
+                    "error": "Rollout changed or rotated since the supplied cursor. Run sync before sending.",
+                }
     else:
         rollout_path = find_rollout_for_thread(sessions_dir, args.thread)
 
@@ -3471,15 +4167,34 @@ def _run_watch(
                     or _record_boundary(source, start_offset) != start_offset
                 ):
                     return 2, {
-                        "status": "gap", "gap": True, "blocked": True,
+                        "status": "resync_required" if abort_on_gap else "gap",
+                        "gap": True,
+                        "blocked": True,
                         "gaps": [_rollout_gap("rollout_changed", rollout_path)],
-                        "thread_id": args.thread, "correlation_id": correlation_id,
+                        "thread_id": args.thread,
+                        "correlation_id": correlation_id,
+                        **({
+                            "reason": "rollout_gap",
+                            "error": "Rollout changed or was truncated since the supplied cursor. Run sync before sending.",
+                        } if abort_on_gap else {}),
                     }
             else:
                 requested_offset = size if args.offset < 0 else min(args.offset, size)
                 start_offset = _record_boundary(source, requested_offset)
                 if args.offset > size:
                     initial_gaps.append(_rollout_gap("offset_past_eof", rollout_path))
+                    if abort_on_gap:
+                        return 2, {
+                            "status": "resync_required",
+                            "gap": True,
+                            "blocked": True,
+                            "gaps": initial_gaps,
+                            "thread_id": args.thread,
+                            "correlation_id": correlation_id,
+                            "rollout_path": str(rollout_path),
+                            "reason": "rollout_gap",
+                            "error": "Supplied offset is past end-of-file. Run sync before sending.",
+                        }
             if relocated or saved_cursor is None or saved_cursor.get("file_id") is None:
                 state = {**(state or {}), "cursor": _source_cursor(source, rollout_path, start_offset)}
         if sys.platform == "win32":
@@ -3523,6 +4238,12 @@ def cmd_watch(args: argparse.Namespace) -> int:
     return rc
 
 
+def _count_unseen_human_messages(path: Path, start_offset: int, thread_id: str) -> int:
+    msgs: list[dict] = []
+    _sync_single_file(path, start_offset, 64, msgs, thread_id=thread_id)
+    return sum(1 for msg in msgs if msg.get("origin") == "desktop_or_human")
+
+
 def cmd_send(args: argparse.Namespace) -> int:
     args.tag = args.tag or uuid.uuid4().hex
     response = {
@@ -3537,17 +4258,21 @@ def cmd_send(args: argparse.Namespace) -> int:
         "resume_state": None,
     }
     try:
+        sync_cursor = _load_sync_cursor_arg(args)
         cmd = _prepare_queue(args)
     except (OSError, ValueError) as exc:
         _emit_json({**response, "status": "error", "error": str(exc)})
         return 2
 
+    check_unseen_human = sync_cursor is not None or args.offset >= 0
     queue_result = None
     queue_rc = 1
     ready_parser = None
+    resync_reason = None
+    unseen_human_count = 0
 
     def dispatch(parser: IncrementalParser, deadline: float | None, blocked: bool) -> bool:
-        nonlocal queue_result, queue_rc, ready_parser
+        nonlocal queue_result, queue_rc, ready_parser, resync_reason, unseen_human_count
         ready_parser = parser
         if parser.target_seen:
             queue_result = {
@@ -3557,12 +4282,28 @@ def cmd_send(args: argparse.Namespace) -> int:
             }
             return False
         if blocked:
+            resync_reason = "rollout_gap"
             queue_result = {
                 "status": "not_attempted",
                 "enqueued": False,
                 "error": "The rollout is blocked. Resolve the gap before sending.",
             }
             return False
+        if check_unseen_human:
+            origin_path = Path(sync_cursor["path"]) if sync_cursor is not None else parser.path
+            origin_offset = sync_cursor["offset"] if sync_cursor is not None else max(0, args.offset)
+            unseen = _count_unseen_human_messages(origin_path, origin_offset, args.thread)
+            if unseen == 0 and _norm_path(parser.path) != _norm_path(origin_path):
+                unseen = _count_unseen_human_messages(parser.path, 0, args.thread)
+            if unseen > 0:
+                unseen_human_count = unseen
+                resync_reason = "unseen_human_messages"
+                queue_result = {
+                    "status": "not_attempted",
+                    "enqueued": False,
+                    "error": f"Detected {unseen} new desktop/human message(s) since last sync. Run sync before sending.",
+                }
+                return False
         wait = args.queue_timeout
         if deadline is not None:
             remaining = deadline - time.monotonic()
@@ -3577,7 +4318,12 @@ def cmd_send(args: argparse.Namespace) -> int:
         queue_rc, queue_result = _run_queue(args, cmd, wait)
         return queue_result["enqueued"] is not False
 
-    rc, watched = _run_watch(args, on_ready=dispatch)
+    rc, watched = _run_watch(
+        args,
+        on_ready=dispatch,
+        sync_cursor=sync_cursor,
+        abort_on_gap=True,
+    )
     response.update(watched)
     response["correlation_id"] = args.tag
     response["queue"] = queue_result
@@ -3591,7 +4337,15 @@ def cmd_send(args: argparse.Namespace) -> int:
     else:
         for field in ("enqueued", "queue_id", "resume_warning"):
             response[field] = queue_result.get(field)
-        if queue_result["enqueued"] is False:
+        if resync_reason is not None:
+            response.update(
+                status="resync_required",
+                reason=resync_reason,
+                unseen_human_messages=unseen_human_count,
+                error=queue_result.get("error"),
+            )
+            rc = 2
+        elif queue_result["enqueued"] is False:
             response.update(status="error", error=queue_result.get("error"))
             rc = queue_rc or 1
         elif response["resume_state"] is None and response["status"] == "error" and ready_parser is not None:
@@ -3698,9 +4452,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--sessions-dir", default=None)
     p_list.add_argument("--codex-bin", default=None)
     p_list.add_argument("--cwd", default=None, help="Filter threads by exact workspace path")
+    p_list.add_argument("--search", default=None, help="Case-insensitive substring filter across title, project, path, ID, or first message")
+    p_list.add_argument("--skip", type=int, default=0, help="Number of matched threads to skip for pagination")
     p_list.add_argument("--include-subagents", action="store_true")
     p_list.add_argument("--limit", type=int, default=8)
     p_list.set_defaults(func=cmd_list)
+
+    p_history = sub.add_parser("history", help="Read recent turns and metadata for an existing Codex thread")
+    p_history.add_argument("--thread", required=True)
+    p_history.add_argument("--turns", type=int, default=5, help="Maximum recent user turns to return (0: unlimited)")
+    p_history.add_argument("--max-messages", type=int, default=20, help="Maximum messages to return (0: unlimited)")
+    p_history.add_argument("--rollout-only", action="store_true", help="Skip app-server read and inspect local rollout files only")
+    p_history.add_argument("--timeout", type=_finite_duration, default=15.0)
+    p_history.add_argument("--codex-home", default=str(default_codex_home()))
+    p_history.add_argument("--sessions-dir", default=None)
+    p_history.add_argument("--codex-bin", default=None)
+    p_history.set_defaults(func=cmd_history)
+
+    p_status = sub.add_parser("status", help="Diagnose a single delivery or tagged turn without blocking or taking a writer lock")
+    p_status.add_argument("--thread", required=True)
+    p_status.add_argument("--tag", type=_tag_argument, default=None, help="Correlation tag to inspect")
+    p_status.add_argument("--queue-id", default=None, help="Optional queue receipt ID returned by queue or send")
+    p_status.add_argument("--path", default=None)
+    p_status.add_argument("--offset", type=int, default=0)
+    status_cursor = p_status.add_mutually_exclusive_group()
+    status_cursor.add_argument("--cursor", help="Cursor JSON returned by find or sync")
+    status_cursor.add_argument("--cursor-file", help="UTF-8 file containing cursor JSON from find or sync")
+    p_status.add_argument("--timeout", type=_finite_duration, default=10.0)
+    p_status.add_argument("--codex-home", default=str(default_codex_home()))
+    p_status.add_argument("--sessions-dir", default=None)
+    p_status.add_argument("--codex-bin", default=None)
+    p_status.set_defaults(func=cmd_status)
 
     p_find = sub.add_parser("find", help="Find rollout history and a complete-line cursor")
     p_find.add_argument("--thread", required=True)
@@ -3742,6 +4524,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("--tag", type=_tag_argument, help="Unique correlation tag (generated when omitted)")
     p_send.add_argument("--path", help="Explicit rollout path for the thread")
     p_send.add_argument("--offset", type=int, default=-1, help="Start byte offset; default uses the last complete line")
+    send_cursor = p_send.add_mutually_exclusive_group()
+    send_cursor.add_argument("--cursor", help="Cursor JSON returned by find or sync for pre-send integrity verification")
+    send_cursor.add_argument("--cursor-file", help="UTF-8 file containing cursor JSON from find or sync")
     p_send.add_argument("--remote", help="Codex app-server endpoint")
     p_send.add_argument("--resume", action="store_true", help="Ask Codex to resume an unloaded thread")
     p_send.add_argument("--timeout", type=_finite_duration, default=150.0, help="Total watcher budget in seconds (default: 150; 0: unlimited)")

@@ -29,3 +29,7 @@ Use `run_command` for the core `send` command with `WaitMsBeforeAsync: 500` and 
 For a split workflow, start `watch` with the same background settings. Submit one `queue` only if an independently verified signal confirms the native watcher is registered. A returned background task ID alone confirms task acceptance. Use atomic `send` when a readiness signal is unavailable.
 
 Use `manage_task` to stop an owned wait task if the user cancels or rebinds. Also stop an owned split listener after a definitive queue rejection. Treat cancellation after an attempted send as a delivery whose result may be uncertain. Resume the original tag if the user asks to recover it.
+
+## Thread footer
+
+Render the core [thread footer](../../SKILL.md#thread-footer) with `<sub>...</sub>` at the end of the reply.

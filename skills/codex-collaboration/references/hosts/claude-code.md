@@ -15,3 +15,7 @@ Run the core `send` command with `Bash(run_in_background: true)` and keep the re
 The split `watch` and `queue` path is available when the host can verify that the native watcher is registered before queueing. Background acceptance and completion notifications have separate meanings. Without the readiness signal, keep both operations in one `send` task.
 
 On cancel or rebind, stop the bridge-owned task by ID with `TaskStop` where available, or use the local `/tasks` stop control. This stops the shell wait. An already accepted or uncertain queue item must be recovered with the original tag. [Claude Code tools reference](https://code.claude.com/docs/en/tools-reference)
+
+## Thread footer
+
+Render the core [thread footer](../../SKILL.md#thread-footer) as Markdown italics (`*...*`) so terminal sessions do not print raw `<sub>` tags.

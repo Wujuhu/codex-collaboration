@@ -39,7 +39,7 @@ Find your host agent below and run the commands for your OS. Each command copies
 | Antigravity | `~/.gemini/config/skills` | No (requires `~/.gemini/config/skills.json`; copy real files on Windows) | [Antigravity](skills/codex-collaboration/references/hosts/antigravity.md) |
 | Claude Code | `~/.claude/skills` | No | [Claude Code](skills/codex-collaboration/references/hosts/claude-code.md) |
 | Pi | `~/.pi/agent/skills` | Yes | [Pi and shell agents](skills/codex-collaboration/references/hosts/pi-and-generic.md) |
-| OpenCode | `~/.config/opencode/skills` | No (global also checks `~/.claude/skills`) | [Pi and shell agents](skills/codex-collaboration/references/hosts/pi-and-generic.md) |
+| OpenCode | `~/.config/opencode/skills` | Yes (also checks `~/.claude/skills`) | [Pi and shell agents](skills/codex-collaboration/references/hosts/pi-and-generic.md) |
 | Other agents | Host’s documented root (e.g. `~/.agents/skills`) | Depends on host | [Pi and shell agents](skills/codex-collaboration/references/hosts/pi-and-generic.md) |
 
 Host documentation for skill discovery is available for [Claude Code](https://code.claude.com/docs/en/skills#choose-where-skills-load), [Pi](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/skills.md#add-it-to-pi), and [OpenCode](https://opencode.ai/docs/skills/#discovery).
@@ -246,14 +246,16 @@ Run the following subcommands with `python path/to/codex_bridge.py`, or `python3
 | `open-project --path PATH` | Request project registration via Codex Desktop. Read the returned status to distinguish confirmed registration, a submitted launch, and an unavailable desktop. |
 | `new [--cwd PATH] [--title TITLE] --message-file FILE` | Create an eligible interactive thread, optionally set a concise sidebar title via `thread/name/set`, and start its first turn. Omit `--cwd` to request Recent. |
 | `rename --thread ID --title TITLE` | Rename an existing local Codex thread via `thread/name/set` without acquiring its writer lock. |
-| `list --limit 8` | List recent local threads and report compressed entries where available. |
+| `list [--cwd PATH] [--search TEXT] --limit 8` | List recent local threads (with optional workspace, keyword search, and `--skip` pagination) including compressed entries. |
+| `history --thread ID [--turns 5]` | Read recent turns, title/project metadata, and an initial sync cursor for an existing thread (App Server read with multi-shard rollout fallback). |
+| `status --thread ID --tag TAG [--queue-id ID]` | Diagnose a single delivery or tagged turn (`completed`, `in_progress`, `queued`, `pending_or_unknown`, `gap`) without blocking or taking a writer lock. |
 | `find --thread ID` | Resolve a thread’s rollout and return its synchronization cursor when readable. |
 | `sync --thread ID --cursor-file FILE` | Read newly recorded messages and return the next synchronization cursor. |
-| `queue --thread ID --tag TAG --message-file FILE` | Submit one marked request. Successful enqueueing and execution are separate statuses. |
-| `watch --thread ID --path PATH --offset OFFSET --tag TAG` | Watch for the tagged turn via native filesystem events without sending a request. |
-| `send --thread ID --path PATH --offset OFFSET --message-file FILE` | Start the native listener, enqueue once after readiness, and wait for the result in one call. A tag is generated when omitted. |
+| `queue --thread ID --tag TAG --message-file FILE` | Low-level one-shot enqueue with a correlation tag. Prefer atomic `send` for normal turns. |
+| `watch --thread ID --resume-state-file FILE` | Native filesystem watcher, primarily for resuming a timed-out `send` or `watch` via `resume_state`. |
+| `send --thread ID --cursor-file FILE --message-file FILE` | Default delivery path for all hosts: verifies the sync cursor (aborting on gaps or unseen human messages), arms the native watcher, enqueues once, and awaits the result. |
 
-Use `send` when the host has one synchronous shell call available. For hosts with background tasks, keep the same tag in separate `watch` and `queue` calls when following the relevant host guide. When a result contains `resume_state`, save **that object** to `watch-resume.json` and run `watch --thread ID --resume-state-file watch-resume.json`. If the queue accepted the request or the delivery result is uncertain, reconnect the listener to the existing delivery. Advance the separate synchronization cursor only after consuming a `sync` page, including any pages indicated by `has_more`.
+All four hosts use atomic `send` as the standard delivery path (run in the background on Antigravity and Claude Code, or synchronously on Pi and shell-only hosts). When a result contains `resume_state`, save **that object** to `watch-resume.json` and run `watch --thread ID --resume-state-file watch-resume.json`. If a wait is interrupted, run `status` first to inspect the existing delivery before reattaching `watch`. Advance the separate synchronization cursor only after consuming a `sync` page, including any pages indicated by `has_more`.
 
 ## Design boundaries and troubleshooting
 
