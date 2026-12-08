@@ -24,6 +24,8 @@ If the project list is empty, open a separate `ask_question` asking for a path o
 
 ## Background command
 
+For heavy first turns on a new thread (such as `max`/`ultra` reasoning), prefer running `new --init-only` first (fast, completes cleanly in a few seconds) and then dispatching the heavy prompt with background `send`. If running a heavy prompt directly inside `new`, launch `new` via background `run_command` with `--timeout 0` (or a generous `--timeout`) and a matching `NotificationTimeoutSeconds` so the bridge does not abort the first turn with `turn/interrupt` and leave the Desktop queue paused.
+
 Use `run_command` for the core `send` command with `WaitMsBeforeAsync: 500` and `NotificationTimeoutSeconds: 180`. Allow enough time for the bridge's own listener deadline and final JSON output. Save the returned task ID with the binding, thread, and tag. Accept its completion notification only for that pending send.
 
 Use `manage_task` to stop an owned wait task if the user cancels or rebinds. Treat cancellation after an attempted send as a delivery whose result may be uncertain, and follow the core `status` / `watch` recovery steps with the original tag if the user asks to recover it.

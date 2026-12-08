@@ -2747,6 +2747,284 @@ class CodexBridgeRegressionTests(unittest.TestCase):
         self.assertEqual(len(page2["threads"]), 1)
         self.assertNotEqual(page1["threads"][0]["thread_id"], page2["threads"][0]["thread_id"])
 
+    def test_new_init_only_and_effort_forwarding_for_app_server_and_exec(self) -> None:
+        tid = "01a20000-0000-7000-8000-000000000091"
+        rollout = self.sessions / f"rollout-2026-12-08T10-00-00-{tid}.jsonl"
+        rollout.write_bytes(_jsonl({"type": "session_meta", "payload": {"id": tid, "cwd": str(self.root), "source": "vscode"}}))
+
+        seen_cmd: list[str] = []
+        seen_turn_params: list[dict] = []
+
+        class FakeStdin:
+            def __init__(self, out_queue: list[bytes]) -> None:
+                self.out_queue = out_queue
+
+            def write(self, data: bytes) -> int:
+                msg = json.loads(data.decode("utf-8"))
+                method = msg.get("method")
+                req_id = msg.get("id")
+                if method == "initialize":
+                    self.out_queue.append(json.dumps({"id": req_id, "result": {}}).encode("utf-8") + b"\n")
+                elif method == "thread/start":
+                    self.out_queue.append(json.dumps({
+                        "id": req_id,
+                        "result": {
+                            "thread": {
+                                "id": tid,
+                                "source": "vscode",
+                                "path": str(rollout),
+                                "model": "gpt-6.2-astra",
+                                "reasoningEffort": "max",
+                            }
+                        },
+                    }).encode("utf-8") + b"\n")
+                elif method == "turn/start":
+                    seen_turn_params.append(msg.get("params") or {})
+                    self.out_queue.append(json.dumps({"id": req_id, "result": {"turn": {"id": "t-init"}}}).encode("utf-8") + b"\n")
+                    self.out_queue.append(json.dumps({
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": tid,
+                            "turn": {"id": "t-init", "status": "completed", "items": [{"type": "agentMessage", "text": "OK"}]},
+                        },
+                    }).encode("utf-8") + b"\n")
+                elif method == "thread/name/set":
+                    self.out_queue.append(json.dumps({"id": req_id, "result": {}}).encode("utf-8") + b"\n")
+                elif method == "thread/unsubscribe":
+                    self.out_queue.append(json.dumps({"id": req_id, "result": {"status": "unsubscribed"}}).encode("utf-8") + b"\n")
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+            def close(self) -> None:
+                self.out_queue.append(b"")
+
+        class FakeStdout:
+            def __init__(self, out_queue: list[bytes]) -> None:
+                self.out_queue = out_queue
+
+            def readline(self) -> bytes:
+                deadline = cb.time.monotonic() + 2.0
+                while not self.out_queue and cb.time.monotonic() < deadline:
+                    cb.time.sleep(0.01)
+                return self.out_queue.pop(0) if self.out_queue else b""
+
+            def close(self) -> None:
+                pass
+
+        class FakeProc:
+            def __init__(self, cmd, *_a, **_kw) -> None:
+                seen_cmd.extend(cmd)
+                self.out_queue: list[bytes] = []
+                self.stdin = FakeStdin(self.out_queue)
+                self.stdout = FakeStdout(self.out_queue)
+                self.stderr = io.BytesIO(b"")
+                self.returncode: int | None = None
+
+            def poll(self) -> int | None:
+                return self.returncode
+
+            def wait(self, timeout: float | None = None) -> int:
+                self.returncode = 0
+                return 0
+
+            def terminate(self) -> None:
+                self.returncode = 0
+
+            def kill(self) -> None:
+                self.returncode = -9
+
+        with mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
+             mock.patch.object(cb, "_supports_app_server_stdio", return_value=True), \
+             mock.patch.object(cb.subprocess, "Popen", side_effect=FakeProc):
+            rc, res = self.run_bridge(
+                "new", "--cwd", str(self.root), "--title", "重任务初始化线程",
+                "--model", "gpt-6.2-astra", "--effort", "max", "--init-only",
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(res["status"], "completed")
+        self.assertTrue(res["init_only"])
+        self.assertEqual(res["effective_model"], "gpt-6.2-astra")
+        self.assertEqual(res["effective_reasoning_effort"], "max")
+        self.assertFalse(res["queue_likely_paused"])
+        self.assertIsNotNone(res["cursor"])
+        self.assertIn('-c', seen_cmd)
+        self.assertIn('model_reasoning_effort="max"', seen_cmd)
+        self.assertEqual(seen_turn_params[0]["effort"], "max")
+
+        # Reject invalid effort and conflicting --init-only + --prompt before launching process.
+        with mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
+             mock.patch.object(cb.subprocess, "Popen") as popen_mock:
+            rc_bad, _ = self.run_bridge("new", "--cwd", str(self.root), "--effort", 'bad"value', "--init-only")
+            rc_conflict, _ = self.run_bridge("new", "--cwd", str(self.root), "--init-only", "--prompt", "hi")
+        self.assertEqual(rc_bad, 2)
+        self.assertEqual(rc_conflict, 2)
+        popen_mock.assert_not_called()
+
+        # Verify exec fallback forwards -c model_reasoning_effort="high".
+        exec_stdout = json.dumps({"type": "thread.started", "thread_id": tid}) + "\n" + json.dumps({"type": "turn.completed"}) + "\n"
+        exec_proc = mock.Mock(returncode=0, stdout=exec_stdout, stderr="")
+        with mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
+             mock.patch.object(cb.subprocess, "run", return_value=exec_proc) as run_mock:
+            rc_exec, res_exec = self.run_bridge(
+                "new", "--backend", "exec", "--cwd", str(self.root), "--effort", "high", "--prompt", "hi",
+            )
+        self.assertEqual(rc_exec, 0)
+        self.assertEqual(res_exec["requested_effort"], "high")
+        exec_cmd = run_mock.call_args.args[0]
+        self.assertIn('model_reasoning_effort="high"', exec_cmd)
+
+    def test_new_timeout_interrupt_marks_queue_likely_paused(self) -> None:
+        tid = "01a20000-0000-7000-8000-000000000092"
+        rollout = self.sessions / f"rollout-2026-12-08T10-05-00-{tid}.jsonl"
+        rollout.write_bytes(_jsonl({"type": "session_meta", "payload": {"id": tid, "cwd": str(self.root), "source": "vscode"}}))
+
+        class FakeStdin:
+            def __init__(self, out_queue: list[bytes]) -> None:
+                self.out_queue = out_queue
+
+            def write(self, data: bytes) -> int:
+                msg = json.loads(data.decode("utf-8"))
+                method = msg.get("method")
+                req_id = msg.get("id")
+                if method == "initialize":
+                    self.out_queue.append(json.dumps({"id": req_id, "result": {}}).encode("utf-8") + b"\n")
+                elif method == "thread/start":
+                    self.out_queue.append(json.dumps({
+                        "id": req_id,
+                        "result": {"thread": {"id": tid, "source": "vscode", "path": str(rollout)}},
+                    }).encode("utf-8") + b"\n")
+                elif method == "turn/start":
+                    self.out_queue.append(json.dumps({"id": req_id, "result": {"turn": {"id": "t-slow"}}}).encode("utf-8") + b"\n")
+                elif method == "turn/interrupt":
+                    self.out_queue.append(json.dumps({"id": req_id, "result": {}}).encode("utf-8") + b"\n")
+                elif method == "thread/unsubscribe":
+                    self.out_queue.append(json.dumps({"id": req_id, "result": {"status": "unsubscribed"}}).encode("utf-8") + b"\n")
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+            def close(self) -> None:
+                self.out_queue.append(b"")
+
+        class FakeStdout:
+            def __init__(self, out_queue: list[bytes]) -> None:
+                self.out_queue = out_queue
+
+            def readline(self) -> bytes:
+                deadline = cb.time.monotonic() + 2.0
+                while not self.out_queue and cb.time.monotonic() < deadline:
+                    cb.time.sleep(0.01)
+                return self.out_queue.pop(0) if self.out_queue else b""
+
+            def close(self) -> None:
+                pass
+
+        class FakeProc:
+            def __init__(self, *_a, **_kw) -> None:
+                self.out_queue: list[bytes] = []
+                self.stdin = FakeStdin(self.out_queue)
+                self.stdout = FakeStdout(self.out_queue)
+                self.stderr = io.BytesIO(b"")
+                self.returncode: int | None = None
+
+            def poll(self) -> int | None:
+                return self.returncode
+
+            def wait(self, timeout: float | None = None) -> int:
+                self.returncode = 0
+                return 0
+
+            def terminate(self) -> None:
+                self.returncode = 0
+
+            def kill(self) -> None:
+                self.returncode = -9
+
+        with mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
+             mock.patch.object(cb, "_supports_app_server_stdio", return_value=True), \
+             mock.patch.object(cb.subprocess, "Popen", side_effect=FakeProc):
+            rc, res = self.run_bridge("new", "--cwd", str(self.root), "--prompt", "slow", "--timeout", "0.15")
+        self.assertEqual(rc, 1)
+        self.assertEqual(res["status"], "timeout")
+        self.assertTrue(res["queue_likely_paused"])
+        self.assertIn("Continue", res["warning"])
+
+    def test_status_and_send_detect_interrupted_last_turn_and_guard_paused_queue(self) -> None:
+        tid = "01a20000-0000-7000-8000-000000000093"
+        rollout = self.write_rollout(
+            tid,
+            _event("task_started", turn_id="t-int"),
+            _message("user", "heavy task"),
+            _event("turn_aborted", turn_id="t-int", reason="interrupted"),
+        )
+        _, found = self.run_bridge("find", "--thread", tid)
+        cf = self.root / "interrupted_cursor.json"
+        cf.write_text(json.dumps(found["cursor"]), encoding="utf-8")
+
+        # 1. status reports queued + last_turn_status=interrupted + queue_likely_paused=True
+        with mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
+             mock.patch.object(cb, "_call_app_server_readonly", return_value={
+                 "thread/queue/list": {"data": [{"id": "q-paused", "input": "[codex-bridge-turn:paused-tag]\nnext"}]}
+             }):
+            rc_s, res_s = self.run_bridge(
+                "status", "--thread", tid, "--tag", "paused-tag", "--queue-id", "q-paused", "--cursor-file", str(cf)
+            )
+            rc_qo, res_qo = self.run_bridge("status", "--thread", tid, "--queue-id", "q-paused")
+        self.assertEqual(rc_s, 0)
+        self.assertEqual(res_s["status"], "queued")
+        self.assertEqual(res_s["last_turn_status"], "interrupted")
+        self.assertTrue(res_s["queue_likely_paused"])
+        self.assertIn("Continue", res_s["diagnosis"])
+        self.assertEqual(rc_qo, 0)
+        self.assertTrue(res_qo["queue_likely_paused"])
+
+        # 2. send blocks enqueue by default when previous turn ended as interrupted
+        with mock.patch.object(cb, "_prepare_queue", return_value=["codex", "queue"]), \
+             mock.patch.object(cb, "_run_queue") as run_queue_blocked:
+            rc_blk, res_blk = self.run_bridge(
+                "send", "--thread", tid, "--cursor-file", str(cf), "--message", "next", "--timeout", "1"
+            )
+        self.assertEqual(rc_blk, 2)
+        self.assertEqual(res_blk["status"], "queue_paused_likely")
+        self.assertEqual(res_blk["reason"], "last_turn_interrupted")
+        self.assertEqual(res_blk["last_turn_status"], "interrupted")
+        self.assertTrue(res_blk["queue_likely_paused"])
+        self.assertFalse(res_blk["enqueued"])
+        run_queue_blocked.assert_not_called()
+
+        # 3. send --allow-interrupted permits enqueue and annotates timeout with interrupted diagnosis
+        with mock.patch.object(cb, "_prepare_queue", return_value=["codex", "queue"]), \
+             mock.patch.object(cb, "_run_queue", return_value=(0, {
+                 "status": "queued", "enqueued": True, "queue_id": "q-forced", "resume_warning": None
+             })) as run_queue_forced:
+            rc_to, res_to = self.run_bridge(
+                "send", "--thread", tid, "--cursor-file", str(cf), "--message", "next",
+                "--allow-interrupted", "--timeout", "0.15",
+            )
+        self.assertEqual(rc_to, 1)
+        self.assertEqual(res_to["status"], "timeout")
+        self.assertTrue(res_to["enqueued"])
+        self.assertEqual(res_to["last_turn_status"], "interrupted")
+        self.assertTrue(res_to["queue_likely_paused"])
+        self.assertIn("Continue", res_to["diagnosis"])
+        run_queue_forced.assert_called_once()
+
+        # 4. Once a subsequent turn completes, status shows queue_likely_paused=False
+        _append(rollout, _event("task_started", turn_id="t-ok"), _event("task_complete", turn_id="t-ok", last_agent_message="ok"))
+        with mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
+             mock.patch.object(cb, "_call_app_server_readonly", return_value={
+                 "thread/queue/list": {"data": [{"id": "q-ok", "input": "[codex-bridge-turn:clean-tag]\nnext"}]}
+             }):
+            rc_clean, res_clean = self.run_bridge("status", "--thread", tid, "--tag", "clean-tag", "--queue-id", "q-ok")
+        self.assertEqual(rc_clean, 0)
+        self.assertEqual(res_clean["status"], "queued")
+        self.assertEqual(res_clean["last_turn_status"], "completed")
+        self.assertFalse(res_clean["queue_likely_paused"])
+        self.assertIn("open/loaded", res_clean["diagnosis"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

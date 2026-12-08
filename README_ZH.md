@@ -244,16 +244,16 @@ flowchart LR
 | `doctor` | 报告选中的 Codex 可执行文件（优先同时支持 `queue` 与 `app-server`）、缺失能力提示及原生监听后端。 |
 | `projects --match PATH` | 列出 Desktop 项目并定位匹配当前工作区的项目。 |
 | `open-project --path PATH` | 请求 Codex Desktop 注册项目。按返回状态区分已确认注册、已提交启动请求和桌面不可用。 |
-| `new [--cwd PATH] [--title TITLE] --message-file FILE` | 创建符合默认显示条件的交互线程并可自动通过 `thread/name/set` 命名标题，发起首轮对话。省略 `--cwd` 可请求最近聊天。 |
+| `new [--cwd PATH] [--title TITLE] [--model SLUG] [--effort LEVEL] (--message-file FILE \| --init-only)` | 创建符合默认显示条件的交互线程并自动通过 `thread/name/set` 命名，支持 `--model`/`--effort` 推理档位、`--timeout 0` 或快速 `--init-only` 初始化。省略 `--cwd` 可请求最近聊天。 |
 | `rename --thread ID --title TITLE` | 通过官方 `thread/name/set` 重命名已有本机线程，不抢占 Codex App 写锁。 |
 | `list [--cwd PATH] [--search TEXT] --limit 8` | 列出近期本机线程（支持按项目路径、关键词 `--search` 筛选及 `--skip` 分页），包括压缩历史。 |
 | `history --thread ID [--turns 5]` | 按 ID 回读已有线程的最近几轮对话、标题/项目元信息与初始同步游标（支持跨分片回退）。 |
-| `status --thread ID [--tag TAG] [--queue-id ID]` | 非阻塞诊断指定 tag 投递、队列回执或最近观察到的回合状态（`completed`、`in_progress`、支持时返回 `queued`、`pending_or_unknown`、`gap`），不占写锁。 |
+| `status --thread ID [--tag TAG] [--queue-id ID]` | 非阻塞诊断指定 tag 投递、队列回执或最近观察到的回合状态（`completed`、`in_progress`、支持时返回 `queued`、`pending_or_unknown`、`gap`），并附带 `last_turn_status` 与 `queue_likely_paused` 诊断，不占写锁。 |
 | `find --thread ID` | 定位线程 rollout，可读时返回同步游标。 |
 | `sync --thread ID --cursor-file FILE` | 读取新记录的消息，返回下一页应使用的同步游标。 |
 | `queue --thread ID --tag TAG --message-file FILE` | 底层单次带标记入队命令；常规投递优先使用原子 `send`。 |
 | `watch --thread ID --resume-state-file FILE` | 原生文件事件监听器，主要用于携带 `resume_state` 续挂超时任务。 |
-| `send --thread ID --cursor-file FILE --message-file FILE` | 全宿主默认投递命令：校验同步游标（遇缺口或未读人工插话中止入队），先启动原生监听，就绪后投递一次并等待结果。 |
+| `send --thread ID --cursor-file FILE --message-file FILE` | 全宿主默认投递命令：校验同步游标（遇缺口、未读人工插话或上一轮处于中断态时默认中止入队，可用 `--allow-interrupted` 显式放行），先启动原生监听，就绪后投递一次并等待结果。 |
 
 四个宿主均统一使用原子 `send` 作为常规投递路径（Antigravity 和 Claude Code 后台运行 `send`，Pi 及纯 Shell 宿主前台运行 `send`）。结果含有 `resume_state` 时，把**该对象**单独存入 `watch-resume.json`，然后运行 `watch --thread ID --resume-state-file watch-resume.json`。等待被中断后，先用 `status` 核对原投递状态再决定是否续挂 `watch`。处理完 `sync` 返回的一页消息后才推进独立的同步游标，`has_more` 为真时继续读下一页。
 

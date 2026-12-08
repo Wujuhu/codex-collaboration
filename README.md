@@ -244,16 +244,16 @@ Run the following subcommands with `python path/to/codex_bridge.py`, or `python3
 | `doctor` | Report the selected Codex binary (preferring full `queue` + `app-server` support), missing capabilities, and native watcher. |
 | `projects --match PATH` | List Desktop projects and identify the matching workspace. |
 | `open-project --path PATH` | Request project registration via Codex Desktop. Read the returned status to distinguish confirmed registration, a submitted launch, and an unavailable desktop. |
-| `new [--cwd PATH] [--title TITLE] --message-file FILE` | Create an eligible interactive thread, optionally set a concise sidebar title via `thread/name/set`, and start its first turn. Omit `--cwd` to request Recent. |
+| `new [--cwd PATH] [--title TITLE] [--model SLUG] [--effort LEVEL] (--message-file FILE \| --init-only)` | Create an eligible interactive thread, apply a sidebar title via `thread/name/set`, optionally override reasoning effort, and run either the first turn (supports `--timeout 0`) or a fast `--init-only` handshake. Omit `--cwd` for Recent. |
 | `rename --thread ID --title TITLE` | Rename an existing local Codex thread via `thread/name/set` without acquiring its writer lock. |
 | `list [--cwd PATH] [--search TEXT] --limit 8` | List recent local threads (with optional workspace, keyword search, and `--skip` pagination) including compressed entries. |
 | `history --thread ID [--turns 5]` | Read recent turns, title/project metadata, and an initial sync cursor for an existing thread (App Server read with multi-shard rollout fallback). |
-| `status --thread ID [--tag TAG] [--queue-id ID]` | Diagnose a tagged delivery, queue receipt, or latest observed turn (`completed`, `in_progress`, `queued` when supported, `pending_or_unknown`, `gap`) without blocking or taking a writer lock. |
+| `status --thread ID [--tag TAG] [--queue-id ID]` | Diagnose a tagged delivery, queue receipt, or latest observed turn (`completed`, `in_progress`, `queued` when supported, `pending_or_unknown`, `gap`) including `last_turn_status` and `queue_likely_paused`, without blocking or taking a writer lock. |
 | `find --thread ID` | Resolve a thread’s rollout and return its synchronization cursor when readable. |
 | `sync --thread ID --cursor-file FILE` | Read newly recorded messages and return the next synchronization cursor. |
 | `queue --thread ID --tag TAG --message-file FILE` | Low-level one-shot enqueue with a correlation tag. Prefer atomic `send` for normal turns. |
 | `watch --thread ID --resume-state-file FILE` | Native filesystem watcher, primarily for resuming a timed-out `send` or `watch` via `resume_state`. |
-| `send --thread ID --cursor-file FILE --message-file FILE` | Default delivery path for all hosts: verifies the sync cursor (aborting on gaps or unseen human messages), arms the native watcher, enqueues once, and awaits the result. |
+| `send --thread ID --cursor-file FILE --message-file FILE` | Default delivery path for all hosts: verifies the sync cursor (aborting on gaps, unseen human messages, or an interrupted prior turn unless `--allow-interrupted`), arms the native watcher, enqueues once, and awaits the result. |
 
 All four hosts use atomic `send` as the standard delivery path (run in the background on Antigravity and Claude Code, or synchronously on Pi and shell-only hosts). When a result contains `resume_state`, save **that object** to `watch-resume.json` and run `watch --thread ID --resume-state-file watch-resume.json`. If a wait is interrupted, run `status` first to inspect the existing delivery before reattaching `watch`. Advance the separate synchronization cursor only after consuming a `sync` page, including any pages indicated by `has_more`.
 

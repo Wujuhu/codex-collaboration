@@ -2049,11 +2049,23 @@ def _new_thread_details(sessions_dir: Path, codex_home: Path, thread_id: str | N
         _project_membership(thread_id, *_project_thread_state(state))
         if thread_id and state is not None else ("unknown", None)
     )
+    end_offset = 0
+    cursor = None
+    if rollout is not None and rollout.is_file():
+        try:
+            with rollout.open("rb") as src:
+                size = src.seek(0, os.SEEK_END)
+                end_offset = _record_boundary(src, size)
+                cursor = _source_cursor(src, rollout, end_offset)
+        except OSError:
+            end_offset = _complete_line_offset(rollout)
+            cursor = None
     return {
         "thread_id": thread_id,
         "rollout_path": str(rollout) if rollout else None,
         "resumable": rollout is not None and rollout.is_file(),
-        "end_offset": _complete_line_offset(rollout) if rollout else 0,
+        "end_offset": end_offset,
+        "cursor": cursor,
         "project_membership": membership,
         "project_id": project_id,
     }
@@ -2094,6 +2106,8 @@ def _parse_strict_rpc_result(msg: dict, method: str) -> dict:
 
 
 MAX_THREAD_TITLE_LENGTH = 200
+_REASONING_EFFORT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_INIT_ONLY_PROMPT = "Session initialized for follow-up collaboration. Reply with OK only."
 
 
 def _normalize_thread_title(raw: str) -> str:
@@ -2102,6 +2116,15 @@ def _normalize_thread_title(raw: str) -> str:
         raise ValueError("Thread title must not be empty.")
     if len(cleaned) > MAX_THREAD_TITLE_LENGTH:
         raise ValueError(f"Thread title exceeds {MAX_THREAD_TITLE_LENGTH} characters.")
+    return cleaned
+
+
+def _normalize_reasoning_effort(raw: str) -> str:
+    cleaned = raw.strip()
+    if not cleaned or not _REASONING_EFFORT_RE.fullmatch(cleaned):
+        raise ValueError(
+            "Reasoning effort must be 1-64 safe identifier characters (e.g. low, medium, high, xhigh, max, ultra)."
+        )
     return cleaned
 
 
@@ -2116,6 +2139,8 @@ def _run_new_via_app_server(
     model: str | None,
     timeout_sec: float,
     title: str | None = None,
+    effort: str | None = None,
+    init_only: bool = False,
 ) -> tuple[int, dict]:
     env = os.environ.copy()
     env["CODEX_HOME"] = str(codex_home)
@@ -2124,11 +2149,18 @@ def _run_new_via_app_server(
         "mode": mode,
         "cwd": str(work_dir),
         "codex_exe": str(codex_exe),
+        "init_only": init_only,
+        "requested_model": model,
+        "requested_effort": effort,
     }
     deadline = time.monotonic() + timeout_sec if timeout_sec > 0 else None
+    app_server_cmd = [str(codex_exe), "app-server"]
+    if effort:
+        app_server_cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
+    app_server_cmd.extend(["--listen", "stdio://"])
     try:
         proc = subprocess.Popen(
-            [str(codex_exe), "app-server", "--listen", "stdio://"],
+            app_server_cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -2235,6 +2267,8 @@ def _run_new_via_app_server(
     thread_id: str | None = None
     thread_source: str | None = None
     rollout_hint: str | None = None
+    effective_model: str | None = None
+    effective_reasoning_effort: str | None = None
     turn_id: str | None = None
     last_agent_message: str | None = None
     terminal: str | None = None
@@ -2359,7 +2393,7 @@ def _run_new_via_app_server(
             _accept_notification(msg, until)
 
     def _remember_thread(result: dict) -> None:
-        nonlocal thread_id, thread_source, rollout_hint
+        nonlocal thread_id, thread_source, rollout_hint, effective_model, effective_reasoning_effort
         thread = result.get("thread")
         tid = thread.get("id") if isinstance(thread, dict) else None
         if not isinstance(tid, str) or not _THREAD_UUID.fullmatch(tid):
@@ -2367,8 +2401,12 @@ def _run_new_via_app_server(
         thread_id = tid
         source = thread.get("source")
         hint = thread.get("path")
+        eff_m = thread.get("model")
+        eff_e = thread.get("reasoningEffort") or thread.get("reasoning_effort")
         thread_source = source if isinstance(source, str) and source else None
         rollout_hint = hint if isinstance(hint, str) and hint else None
+        effective_model = eff_m if isinstance(eff_m, str) and eff_m else None
+        effective_reasoning_effort = eff_e if isinstance(eff_e, str) and eff_e else None
 
     def _recover_thread_reply() -> None:
         # A response already queued at the deadline or while the child exits still identifies
@@ -2404,10 +2442,13 @@ def _run_new_via_app_server(
             start_params["model"] = model
         thread_create_requested = True
         _remember_thread(_request(2, "thread/start", start_params, deadline))
-        result = _request(3, "turn/start", {
+        turn_params: dict = {
             "threadId": thread_id,
             "input": [{"type": "text", "text": prompt}],
-        }, deadline)
+        }
+        if effort:
+            turn_params["effort"] = effort
+        result = _request(3, "turn/start", turn_params, deadline)
         turn = result.get("turn")
         turn_id = turn.get("id") if isinstance(turn, dict) else None
         if not isinstance(turn_id, str) or not turn_id:
@@ -2503,7 +2544,28 @@ def _run_new_via_app_server(
         if hint.is_absolute() and _validate_rollout_thread(hint, thread_id)[0]:
             details["rollout_path"] = str(hint)
             details["resumable"] = True
-            details["end_offset"] = _complete_line_offset(hint)
+            try:
+                with hint.open("rb") as src:
+                    size = src.seek(0, os.SEEK_END)
+                    details["end_offset"] = _record_boundary(src, size)
+                    details["cursor"] = _source_cursor(src, hint, details["end_offset"])
+            except OSError:
+                details["end_offset"] = _complete_line_offset(hint)
+
+    last_turn_info = (
+        _inspect_last_turn_state(
+            sessions_dir,
+            thread_id,
+            Path(details["rollout_path"]) if details.get("rollout_path") else None,
+        )
+        if thread_id
+        else {"last_turn_id": None, "last_turn_status": None, "queue_likely_paused": False}
+    )
+    queue_likely_paused = bool(
+        terminal in ("interrupted", "aborted")
+        or interrupt_status in ("requested", "timeout", "unconfirmed")
+        or last_turn_info["queue_likely_paused"]
+    )
 
     warnings = []
     if thread_id and not details["resumable"]:
@@ -2512,6 +2574,10 @@ def _run_new_via_app_server(
         warnings.append("Writer lock release could not be verified. A remaining pathname may be stale.")
     if unsubscribe_status not in ("unsubscribed", "notSubscribed", "notLoaded", "not_attempted"):
         warnings.append(f"App Server unsubscribe status: {unsubscribe_status}.")
+    if queue_likely_paused:
+        warnings.append(
+            "First turn ended as interrupted/aborted; Codex Desktop pauses queued follow-ups on interrupted threads until the user clicks Continue in Codex App (or start a fresh thread)."
+        )
     if title and title_applied is False:
         warnings.append(f"Thread title could not be applied: {title_error or 'unknown error'}.")
     elif title and thread_id and title_applied is None and title_error:
@@ -2550,6 +2616,9 @@ def _run_new_via_app_server(
         "_fallback_eligible": fallback_eligible and process_exited,
         "turn_completed": terminal == "completed",
         "turn_status": terminal,
+        "effective_model": effective_model,
+        "effective_reasoning_effort": effective_reasoning_effort,
+        "queue_likely_paused": queue_likely_paused,
         "title": title,
         "title_applied": title_applied,
         "title_error": title_error,
@@ -2587,7 +2656,21 @@ def cmd_new(args: argparse.Namespace) -> int:
             _emit_json({"status": "error", "error": str(exc)})
             return 2
 
-    if args.message_file:
+    effort: str | None = None
+    if getattr(args, "effort", None) is not None:
+        try:
+            effort = _normalize_reasoning_effort(args.effort)
+        except ValueError as exc:
+            _emit_json({"status": "error", "error": str(exc)})
+            return 2
+
+    init_only = bool(getattr(args, "init_only", False))
+    if init_only and (args.message_file is not None or args.prompt is not None):
+        _emit_json({"status": "error", "error": "--init-only cannot be combined with --prompt or --message-file."})
+        return 2
+    if init_only:
+        prompt = _INIT_ONLY_PROMPT
+    elif args.message_file:
         try:
             prompt = Path(_expand_and_clean_path(args.message_file)).read_text(encoding="utf-8-sig")
         except (OSError, UnicodeDecodeError) as exc:
@@ -2596,7 +2679,7 @@ def cmd_new(args: argparse.Namespace) -> int:
     elif args.prompt is not None:
         prompt = args.prompt
     else:
-        _emit_json({"status": "error", "error": "Provide --prompt or --message-file."})
+        _emit_json({"status": "error", "error": "Provide --prompt, --message-file, or --init-only."})
         return 2
 
     if args.cwd:
@@ -2634,6 +2717,8 @@ def cmd_new(args: argparse.Namespace) -> int:
                 model=args.model,
                 timeout_sec=args.timeout,
                 title=title,
+                effort=effort,
+                init_only=init_only,
             )
             fallback_eligible = payload.pop("_fallback_eligible", False)
             if backend_choice != "auto" or not fallback_eligible:
@@ -2667,6 +2752,8 @@ def cmd_new(args: argparse.Namespace) -> int:
     ]
     if args.model:
         cmd.extend(["-m", args.model])
+    if effort:
+        cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
     cmd.append("-")
 
     env = os.environ.copy()
@@ -2701,8 +2788,12 @@ def cmd_new(args: argparse.Namespace) -> int:
                 "writer_lock_released": True if lock_present is False else None,
                 "mode": mode,
                 "cwd": str(work_dir),
+                "init_only": init_only,
+                "requested_model": args.model,
+                "requested_effort": effort,
                 **_new_thread_details(sessions_dir, codex_home, tid),
                 "turn_completed": terminal == "completed",
+                "queue_likely_paused": terminal in ("interrupted", "aborted") or True,
                 "title": title,
                 "title_applied": False if title else None,
                 "title_error": "Thread renaming requires the app-server backend." if title else None,
@@ -2754,8 +2845,12 @@ def cmd_new(args: argparse.Namespace) -> int:
             "writer_lock_released": True if lock_present is False else None,
             "mode": mode,
             "cwd": str(work_dir),
+            "init_only": init_only,
+            "requested_model": args.model,
+            "requested_effort": effort,
             **details,
             "turn_completed": terminal == "completed",
+            "queue_likely_paused": terminal in ("interrupted", "aborted"),
             "title": title,
             "title_applied": False if title else None,
             "title_error": "Thread renaming requires the app-server backend." if title else None,
@@ -3865,6 +3960,71 @@ def cmd_history(args: argparse.Namespace) -> int:
     return 0
 
 
+def _inspect_last_turn_state(
+    sessions_dir: Path,
+    thread_id: str,
+    fallback_path: Path | None = None,
+) -> dict:
+    """Inspect the latest observed turn state across readable shards of a thread."""
+    shards = _all_plain_rollouts_for_thread(sessions_dir, thread_id)
+    if fallback_path is not None and fallback_path.is_file():
+        norm_fb = _norm_path(fallback_path)
+        if all(_norm_path(p) != norm_fb for p in shards):
+            ok, _ = _validate_rollout_thread(fallback_path, thread_id)
+            if ok:
+                shards.append(fallback_path)
+                shards.sort(key=_rollout_selection_key)
+    if not shards:
+        return {
+            "last_turn_id": None,
+            "last_turn_status": None,
+            "queue_likely_paused": False,
+        }
+    parser = IncrementalParser(thread_id, shards[0], 0, correlation_id=None)
+    gaps: list[dict] = []
+    last_terminal: dict | None = None
+    while True:
+        term, _ = _advance_watch(parser, sessions_dir, gaps)
+        if term is None:
+            break
+        last_terminal = term
+        parser.last_final_answer = None
+        parser.diagnostics = []
+    if parser.active_turn_id is not None:
+        return {
+            "last_turn_id": parser.active_turn_id,
+            "last_turn_status": "in_progress",
+            "queue_likely_paused": False,
+        }
+    if last_terminal is not None:
+        raw_status = last_terminal.get("status")
+        norm_status = "interrupted" if raw_status in ("aborted", "interrupted") else raw_status
+        return {
+            "last_turn_id": last_terminal.get("turn_id"),
+            "last_turn_status": norm_status,
+            "queue_likely_paused": norm_status == "interrupted",
+        }
+    return {
+        "last_turn_id": None,
+        "last_turn_status": None,
+        "queue_likely_paused": False,
+    }
+
+
+def _queue_pause_diagnosis(delivery_state: str, last_turn_info: dict) -> str | None:
+    if last_turn_info.get("queue_likely_paused"):
+        return (
+            "The previous turn ended as interrupted/aborted. Codex Desktop pauses queued messages "
+            "on interrupted threads until the user clicks Continue in Codex App (or start a fresh thread)."
+        )
+    if delivery_state == "queued":
+        return (
+            "Message is queued and has not started yet. Confirm the thread is open/loaded in Codex App "
+            "(or wait for any active turn to finish)."
+        )
+    return None
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     codex_home = Path(_expand_and_clean_path(args.codex_home))
     sessions_dir = (
@@ -3897,6 +4057,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             timeout_sec=args.timeout,
         )
         delivery_state = "queued" if matched_queue_entry is not None else "pending_or_unknown"
+        last_turn_info = _inspect_last_turn_state(sessions_dir, thread_id)
         _emit_json({
             "status": delivery_state,
             "delivery_state": delivery_state,
@@ -3906,6 +4067,8 @@ def cmd_status(args: argparse.Namespace) -> int:
             "queue_probe": queue_probe_state,
             "queue_entry_found": matched_queue_entry is not None,
             "target_seen": False,
+            **last_turn_info,
+            "diagnosis": _queue_pause_diagnosis(delivery_state, last_turn_info),
             "rollout_path": None,
             "end_offset": None,
             "resume_state": None,
@@ -3948,6 +4111,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                 timeout_sec=args.timeout,
             )
             if matched_queue_entry is not None:
+                last_turn_info = _inspect_last_turn_state(sessions_dir, thread_id)
                 _emit_json({
                     "status": "queued",
                     "delivery_state": "queued",
@@ -3957,6 +4121,8 @@ def cmd_status(args: argparse.Namespace) -> int:
                     "queue_probe": queue_probe_state,
                     "queue_entry_found": True,
                     "target_seen": False,
+                    **last_turn_info,
+                    "diagnosis": _queue_pause_diagnosis("queued", last_turn_info),
                     "rollout_path": None,
                     "end_offset": None,
                     "resume_state": None,
@@ -4062,6 +4228,15 @@ def cmd_status(args: argparse.Namespace) -> int:
             last_terminal["gap"] = bool(gaps)
             last_terminal["gaps"] = gaps
             last_terminal["blocked"] = bool(blocked or scan_blocked)
+            if last_terminal.get("status") in ("aborted", "interrupted"):
+                last_terminal["last_turn_status"] = "interrupted"
+                last_terminal["queue_likely_paused"] = True
+                last_terminal["diagnosis"] = _queue_pause_diagnosis(
+                    "interrupted", {"queue_likely_paused": True}
+                )
+            else:
+                last_terminal["last_turn_status"] = last_terminal.get("status")
+                last_terminal["queue_likely_paused"] = False
             if relocated:
                 last_terminal["relocated"] = True
             _emit_json(last_terminal)
@@ -4120,6 +4295,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         timeout_sec=args.timeout,
     )
     delivery_state = "queued" if matched_queue_entry is not None else "pending_or_unknown"
+    last_turn_info = _inspect_last_turn_state(sessions_dir, thread_id, fallback_path=parser.path)
     _emit_json({
         "status": delivery_state,
         "delivery_state": delivery_state,
@@ -4129,6 +4305,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         "queue_probe": queue_probe_state,
         "queue_entry_found": matched_queue_entry is not None,
         "target_seen": False,
+        **last_turn_info,
+        "diagnosis": _queue_pause_diagnosis(delivery_state, last_turn_info),
         "rollout_path": str(parser.path),
         "end_offset": parser.offset,
         "resume_state": parser.resume_state(),
@@ -4684,15 +4862,17 @@ def cmd_send(args: argparse.Namespace) -> int:
         return 2
 
     check_unseen_human = sync_cursor is not None or args.offset >= 0
+    allow_interrupted = bool(getattr(args, "allow_interrupted", False))
     queue_result = None
     queue_rc = 1
     ready_parser = None
     resync_reason = None
+    paused_turn_info: dict | None = None
     unseen_human_count = 0
     inspect_gaps: list[dict] = []
 
     def dispatch(parser: IncrementalParser, deadline: float | None, blocked: bool) -> bool:
-        nonlocal queue_result, queue_rc, ready_parser, resync_reason, unseen_human_count, inspect_gaps
+        nonlocal queue_result, queue_rc, ready_parser, resync_reason, paused_turn_info, unseen_human_count, inspect_gaps
         ready_parser = parser
         if parser.target_seen:
             queue_result = {
@@ -4737,6 +4917,20 @@ def cmd_send(args: argparse.Namespace) -> int:
                     "error": f"Detected {unseen} new desktop/human message(s) since last sync. Run sync before sending.",
                 }
                 return False
+        if not allow_interrupted:
+            last_info = _inspect_last_turn_state(sessions_dir, args.thread, fallback_path=parser.path)
+            if last_info.get("queue_likely_paused"):
+                paused_turn_info = last_info
+                queue_result = {
+                    "status": "not_attempted",
+                    "enqueued": False,
+                    "error": (
+                        "The previous turn ended as interrupted/aborted; Codex Desktop pauses queued messages "
+                        "until the user clicks Continue in Codex App. Ask the user to resume in Codex App "
+                        "(or start a fresh thread), or pass --allow-interrupted to enqueue anyway."
+                    ),
+                }
+                return False
         wait = args.queue_timeout
         if deadline is not None:
             remaining = deadline - time.monotonic()
@@ -4777,7 +4971,16 @@ def cmd_send(args: argparse.Namespace) -> int:
     else:
         for field in ("enqueued", "queue_id", "resume_warning"):
             response[field] = queue_result.get(field)
-        if resync_reason is not None:
+        if paused_turn_info is not None:
+            response.update(
+                status="queue_paused_likely",
+                reason="last_turn_interrupted",
+                **paused_turn_info,
+                diagnosis=_queue_pause_diagnosis("queued", paused_turn_info),
+                error=queue_result.get("error"),
+            )
+            rc = 2
+        elif resync_reason is not None:
             response.update(
                 status="resync_required",
                 reason=resync_reason,
@@ -4796,6 +4999,13 @@ def cmd_send(args: argparse.Namespace) -> int:
             response["resume_state"] = ready_parser.resume_state()
             response["end_offset"] = ready_parser.offset
             response["rollout_path"] = str(ready_parser.path)
+    if response.get("status") == "timeout" and not response.get("target_seen"):
+        fallback_p = Path(response["rollout_path"]) if response.get("rollout_path") else None
+        timeout_last = _inspect_last_turn_state(sessions_dir, args.thread, fallback_path=fallback_p)
+        response.update(timeout_last)
+        diag = _queue_pause_diagnosis("queued", timeout_last)
+        if diag:
+            response["diagnosis"] = diag
     _emit_json(response)
     return rc
 
@@ -4849,18 +5059,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_new.add_argument("--prompt", default=None)
     p_new.add_argument("--message-file", default=None)
     p_new.add_argument(
+        "--init-only",
+        action="store_true",
+        help="Initialize a clean desktop-eligible thread with a minimal confirmation turn so heavy prompts can be sent via send + watch",
+    )
+    p_new.add_argument(
         "--sandbox",
         default="read-only",
         choices=["read-only", "workspace-write", "danger-full-access"],
     )
     p_new.add_argument("--model", default=None)
     p_new.add_argument(
+        "--effort",
+        "--reasoning-effort",
+        dest="effort",
+        default=None,
+        help="Reasoning effort override (e.g. low, medium, high, xhigh, max, ultra)",
+    )
+    p_new.add_argument(
         "--backend",
         default="auto",
         choices=["auto", "app-server", "exec"],
         help="Creation backend: auto prefers the short-lived stdio App Server and can fall back to exec",
     )
-    p_new.add_argument("--timeout", type=_finite_duration, default=600.0)
+    p_new.add_argument(
+        "--timeout",
+        type=_finite_duration,
+        default=600.0,
+        help="First-turn deadline in seconds (default: 600; 0: unlimited without mid-turn interrupt)",
+    )
     p_new.add_argument("--codex-home", default=str(default_codex_home()))
     p_new.add_argument("--sessions-dir", default=None)
     p_new.add_argument("--codex-bin", default=None)
@@ -4972,6 +5199,11 @@ def build_parser() -> argparse.ArgumentParser:
     send_cursor.add_argument("--cursor-file", help="UTF-8 file containing cursor JSON from find or sync")
     p_send.add_argument("--remote", help="Codex app-server endpoint")
     p_send.add_argument("--resume", action="store_true", help="Ask Codex to resume an unloaded thread")
+    p_send.add_argument(
+        "--allow-interrupted",
+        action="store_true",
+        help="Allow enqueuing even if the previous rollout turn ended as interrupted/aborted (Codex Desktop may keep the queue paused until Continue is clicked)",
+    )
     p_send.add_argument("--timeout", type=_finite_duration, default=150.0, help="Total watcher budget in seconds (default: 150; 0: unlimited)")
     p_send.add_argument("--queue-timeout", type=_finite_duration, default=30.0, help="Maximum queue command time in seconds (default: 30)")
     p_send.add_argument("--codex-home", default=str(default_codex_home()))
