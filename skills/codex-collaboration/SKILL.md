@@ -1,13 +1,17 @@
 ---
 name: codex-collaboration
 description: >-
-  Connect a coding agent to local OpenAI Codex on Windows, macOS, or Linux.
-  Use when the user asks to collaborate with Codex, select or register a
-  Codex Desktop project, create a conversation eligible for the Codex App
-  sidebar, or continue the same conversation after the user intervenes in Codex App.
+  Delegate tasks to local Codex when the user asks to use Codex, GPT, or a
+  specific GPT model, even without the word Codex (调用GPT模型, 让GPT分析,
+  用 GPT-6.2 Sol 审查, 让 6.2 Astra max 看看). Also use for Codex Desktop
+  projects, sidebar conversations, and resuming work after the user steps in.
+  Skip standalone questions about models, API integration alone, and requests
+  excluding Codex.
 ---
 
 # Codex Collaboration
+
+Treat a request to have GPT do work as a request to run that work through local Codex. Check intent before project selection. A model name in an example, code, or a question about GPT does not delegate work. Respect explicit requests to use another service or avoid Codex. Pass the actual task and constraints to Codex without repeating the instruction to delegate.
 
 Use the [bridge script](scripts/codex_bridge.py) with Python 3.9+. Set `BRIDGE` to its installed path in the examples below. Use `python3` where that is the local Python command. Keep the same Codex executable, home, and sessions directory throughout a binding. Pass `--codex-bin`, `--codex-home`, or `--sessions-dir` to the commands that support them when using nondefault locations.
 
@@ -29,11 +33,28 @@ Present the choices for the matching situation. Each menu lets the user enter a 
 
 Use the second menu to list all existing projects with their paths. Preserve the returned order and paginate only for a host limit. Omit project counts and unrelated recommendations. When the list is empty, open a separate prompt for an absolute path or Thread ID and offer to go back. In every `Other`, accept an absolute or home-relative local path and a complete Thread ID. Match a project name only when it is unique. Ask about ambiguous input before acting. Cancellation or an empty answer leaves the thread unbound.
 
+## Resolve the model
+
+Keep the selected project and normal permission rules. Plain Codex requests inherit the local defaults for new threads. For GPT, a named model, or a requested reasoning level, run this read-only check before `new` or, for a follow-up, after `sync` and before `send`. Read the JSON even on exit code 2.
+
+```bash
+python "$BRIDGE" resolve-model --model "<name>" [--effort "<level>"] [--cwd "<path>"] [--thread "<thread-id>"]
+```
+
+- Pass `GPT` for “调用 GPT 模型” or the user's model name, including partial versions. Split out the requested effort, e.g. “6.2 Astramax” becomes `--model "6.2 Astra" --effort max`. Use `--model Codex` for effort alone. Omit `--effort` when unspecified. Use the target project's path, omitting it for Recent.
+- On `ok`, use the returned `new_args` as individual arguments to `new`. Empty arguments preserve the local defaults. Mention a `warning` when an incompatible inherited effort requires the model's recommended level. Never substitute a different explicitly requested level.
+- On `ambiguous`, ask which of the matching `candidates` to use. On `not_found` or `unsupported_effort`, explain the available choices and resolve the user's choice before dispatch. If lookup is `unavailable`, verify the model and effort against the same Codex home's `models_cache.json` and configuration when possible. Do not guess.
+- For existing threads, include `--thread`. On `action: reuse`, continue with `send`. On `switch`, start a new thread in the same location with the resolved settings and only the necessary synced context. If the user requires the original thread, have them change its settings in Codex App and recheck. On `unknown`, verify the settings or ask before proceeding. Queued messages cannot change the thread's model or effort.
+
 ## Create and bind
 
 For a new project, run `open-project --path "<path>"`. Use `--git-init` when the user asks for Git initialization. A registered result confirms the project was read back. For `launch_submitted` or `timeout`, check `projects --match "<path>"` or ask the user to confirm the sidebar. A path-only start is available if they accept unconfirmed sidebar registration or Desktop is unavailable.
 
-For a new thread, use `new --cwd "<path>" --title "<concise-title>" [--model "<slug>"] [--effort "<level>"] --sandbox read-only --message-file "<prompt-file>"`, or omit `--cwd` for Recent. Always derive and pass a concise, telegraphic `--title` automatically from the user's task (match the user's language, drop filler words, keep action + target + key qualifier, single line without trailing punctuation, roughly 8–18 Chinese characters or 3–7 English words; do not ask the user to name it). When the user specifies a model and reasoning level (e.g., `6.2 Astra max` / `6.2 Astramax`), check `~/.codex/models_cache.json` (`slug` and `supported_reasoning_levels`) and pass both `--model` and `--effort` explicitly so the thread does not silently inherit a heavier global default such as `ultra` from `config.toml`; verify `effective_model` and `effective_reasoning_effort` in the result. For heavy reasoning or long-running tasks (such as `max`/`ultra` analysis), avoid stuffing the heavy prompt into a short-timeout `new`: prefer initializing a clean thread first with `new --cwd "<path>" --title "<concise-title>" [--model "<slug>"] [--effort "<level>"] --sandbox read-only --init-only` (a few seconds, ends cleanly as `completed` and appears in the Codex App sidebar) and then delivering the heavy prompt via `send` + `watch` (whose timeouts never issue `turn/interrupt`), or pass `--timeout 0` to `new` when running the heavy first turn directly. Use `workspace-write` when the user explicitly asks Codex to edit. The default backend starts a short-lived official stdio App Server. It creates a desktop-eligible `source: "vscode"` when available, applies the title via `thread/name/set` (even when the first turn times out after creating a rollout), issues `thread/unsubscribe`, and exits. Check `desktop_source_eligible`, `project_membership`, `title_applied`, `writer_lock_released`, and `queue_likely_paused` for the observed state. The user can open the eligible thread from the appropriate Codex App project or Recent. When `thread_creation_uncertain` is true, check the app or `list` before trying again. Keep any returned `thread_id`, even for an incomplete or timed-out first turn—**however, if `turn_status` is `interrupted`/`aborted` or `queue_likely_paused` is `true`, do not silently queue follow-ups with `send` and wait**: Codex Desktop pauses queued messages on interrupted threads until the user clicks Continue in Codex App (ask the user to click Continue in Codex App, or start a fresh thread if the interrupted first turn produced no useful context).
+For a new thread, use `new --cwd "<path>" --title "<concise-title>" [--model "<slug>"] [--effort "<level>"] --sandbox read-only --message-file "<prompt-file>"`, or omit `--cwd` for Recent. Use `workspace-write` when the user explicitly asks for edits, including edits delegated to GPT. Derive a concise `--title` from the task in the user's language without asking them to name it. Keep the action, target and key qualifier on one line without trailing punctuation, roughly 8–18 Chinese characters or 3–7 English words.
+
+For a long first turn with a specific model or effort, send the actual task via `new --timeout 0` so the overrides apply directly. Otherwise, heavy work can start with `new --init-only` using the same settings, followed by `send` and `watch` whose timeouts never issue `turn/interrupt`. Check `effective_model` and `effective_reasoning_effort` in the result. Report any mismatch or missing confirmation for explicit requests without claiming success or automatically resending.
+
+The default backend starts a short-lived official stdio App Server. It creates a desktop-eligible `source: "vscode"` when available, applies the title via `thread/name/set` (even when the first turn times out after creating a rollout), issues `thread/unsubscribe`, and exits. Check `desktop_source_eligible`, `project_membership`, `title_applied`, `writer_lock_released`, and `queue_likely_paused` for the observed state. The user can open the eligible thread from the appropriate Codex App project or Recent. When `thread_creation_uncertain` is true, check the app or `list` before trying again. Keep any returned `thread_id`, even for an incomplete or timed-out first turn—**however, if `turn_status` is `interrupted`/`aborted` or `queue_likely_paused` is `true`, do not silently queue follow-ups with `send` and wait**: Codex Desktop pauses queued messages on interrupted threads until the user clicks Continue in Codex App (ask the user to click Continue in Codex App, or start a fresh thread if the interrupted first turn produced no useful context).
 
 When binding to an existing thread ID, run `history --thread "<thread-id>" --turns 5` (or `find --thread "<thread-id>"` when only rollout location and cursor are needed) to obtain verified metadata (`title`, `project_name`), recent context across shards, and the initial `cursor`. If `history` returns `cursor: null`, treat it as a read-only preview that cannot enter `sync`/`send` until a readable local rollout is available. If `complete` is `false`, note that older compressed or unpaged history was not read. On `compressed`, ask the user to resume the thread so Codex can materialize the text rollout. On `not_found`, verify the ID and the local store. Only call `rename --thread "<thread-id>" --title "<concise-title>"` on an existing thread when the user explicitly asks to rename it (calls `thread/name/set` directly without acquiring the thread writer lock). Keep a binding identifier so delayed output from a prior binding can be ignored.
 
@@ -52,7 +73,7 @@ When binding to an existing thread ID, run `history --thread "<thread-id>" --tur
 
 Keep the `sync` cursor separate from the listener state. An `end_offset` from `send` or `watch` is for listening. The next `sync` must start from its own previously saved cursor to pick up human messages written while listening.
 
-Continue using the same thread for follow-ups on the same task, honoring new user instructions from either interface. Before sending another prompt, resolve any pending delivery. On pause, disconnect, or rebind, retire the current binding and use the adapter to stop its owned wait task if appropriate. Stopping a wait cannot withdraw a queue item.
+Keep the same thread for follow-ups unless the user changes the target or the [model check](#resolve-the-model) requires a switch. Honor new user instructions from either interface. Before sending another prompt, resolve any pending delivery. On pause, disconnect, or rebind, retire the current binding and use the adapter to stop its owned wait task if appropriate. Stopping a wait cannot withdraw a queue item.
 
 ## Thread footer
 

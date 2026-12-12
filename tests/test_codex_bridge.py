@@ -1348,7 +1348,10 @@ class CodexBridgeRegressionTests(unittest.TestCase):
                 elif method == "thread/start":
                     self.out_queue.append(json.dumps({
                         "id": req_id,
-                        "result": {"thread": {"id": tid, "source": "vscode", "path": str(rollout)}},
+                        "result": {
+                            "model": "gpt-5", "reasoningEffort": "high",
+                            "thread": {"id": tid, "source": "vscode", "path": str(rollout)},
+                        },
                     }).encode("utf-8") + b"\n")
                 elif method == "turn/start":
                     self.out_queue.append(_jsonl({"id": req_id, "result": {"turn": {"id": "requested-turn"}}}))
@@ -1450,7 +1453,27 @@ class CodexBridgeRegressionTests(unittest.TestCase):
         methods = [m.get("method") for m in sent_requests]
         self.assertEqual(methods, ["initialize", "initialized", "thread/start", "turn/start", "thread/unsubscribe"])
         self.assertEqual(sent_requests[2]["params"]["model"], "gpt-5")
+        self.assertEqual(sent_requests[2]["params"]["sandbox"], "read-only")
+        self.assertEqual(sent_requests[2]["params"]["approvalPolicy"], "never")
+        self.assertNotIn("effort", sent_requests[3]["params"])
+        self.assertEqual(result["effective_model"], "gpt-5")
+        self.assertEqual(result["effective_reasoning_effort"], "high")
         self.assertEqual(created_procs[0].kwargs["env"]["CODEX_HOME"], str(self.codex_home))
+
+        # A different model confirmed by thread/start must never receive the task.
+        sent_requests.clear()
+        with mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
+             mock.patch.object(cb, "_supports_app_server_stdio", return_value=True), \
+             mock.patch.object(cb.subprocess, "Popen", side_effect=fake_popen):
+            rc, result = self.run_bridge(
+                "new", "--cwd", str(self.root), "--prompt", "edit", "--model", "gpt-5-mini",
+                "--sandbox", "workspace-write",
+            )
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(result["effective_model"], "gpt-5")
+        self.assertEqual(sent_requests[2]["params"]["sandbox"], "workspace-write")
+        self.assertNotIn("turn/start", [r.get("method") for r in sent_requests])
+        self.assertEqual(sent_requests[-1]["method"], "thread/unsubscribe")
 
     def test_new_via_app_server_timeout_preserves_thread_id_and_terminates_process(self) -> None:
         tid = "01a20000-0000-7000-8000-000000000061"
@@ -2746,6 +2769,93 @@ class CodexBridgeRegressionTests(unittest.TestCase):
         self.assertFalse(page2["has_more"])
         self.assertEqual(len(page2["threads"]), 1)
         self.assertNotEqual(page1["threads"][0]["thread_id"], page2["threads"][0]["thread_id"])
+
+    def test_resolve_model_matches_catalog_without_starting_or_resuming_threads(self) -> None:
+        tid = "01A20000-0000-7000-8000-000000000090"
+        default, astra, mini = "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-mini"
+
+        def model(slug, *levels):
+            return {
+                "model": slug, "displayName": slug.replace("-", " ").upper(),
+                "supportedReasoningEfforts": [{"reasoningEffort": level} for level in levels],
+                "defaultReasoningEffort": levels[0], "isDefault": slug == default,
+            }
+
+        thread = {"id": tid.lower(), "model": astra, "reasoningEffort": "ultra"}
+        replies = {
+            "config/read": {"config": {"model": default, "model_reasoning_effort": "ultra"}},
+            "model/list": {"data": [
+                model(default, "high", "ultra"), model(astra, "high", "max", "ultra"),
+                model(mini, "medium", "low"), model("gpt-6.20-astra", "high"),
+            ]},
+            "thread/read": {"thread": thread},
+        }
+
+        def read_only(_exe, _home, calls, *args, **kwargs):
+            for method, params in calls:
+                self.assertIn(method, replies)
+                if method == "thread/read":
+                    self.assertEqual(params["threadId"], tid)
+            return {method: replies[method] for method, _ in calls}
+
+        with mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
+             mock.patch.object(cb, "_call_app_server_readonly", side_effect=read_only), \
+             mock.patch.object(cb.subprocess, "Popen", side_effect=AssertionError("unexpected launch")):
+            for query, extra, slug, effort, expected_args in [
+                ("GPT", [], default, "ultra", []),
+                ("gPt 6.2 AsTrA", [], astra, "ultra", ["--model", astra]),
+                (astra, ["--effort", "max"], astra, "max", ["--model", astra, "--effort", "max"]),
+                (mini, [], mini, "medium", ["--model", mini, "--effort", "medium"]),
+            ]:
+                with self.subTest(query=query, extra=extra):
+                    rc, result = self.run_bridge("resolve-model", "--model", query, *extra)
+                    self.assertEqual((rc, result["status"]), (0, "ok"))
+                    self.assertEqual((result["model"], result["effort"]), (slug, effort))
+                    self.assertEqual(result["new_args"], expected_args)
+
+            for query, extra, status in [
+                ("GPT-6.2", [], "ambiguous"),
+                ("GPT-8.9", [], "not_found"),
+                (mini, ["--effort", "ultra"], "unsupported_effort"),
+            ]:
+                with self.subTest(query=query, status=status):
+                    rc, result = self.run_bridge("resolve-model", "--model", query, *extra)
+                    self.assertEqual((rc, result["status"]), (2, status))
+                    if status == "ambiguous":
+                        self.assertCountEqual(result["candidates"], [astra, mini])
+
+            for current, query, extra, action in [
+                (astra, astra, [], "reuse"), (default, astra, [], "switch"), (None, astra, [], "unknown"),
+                (astra, "GPT", [], "reuse"), (astra, "GPT", ["--effort", "max"], "switch"),
+                (astra, astra, ["--effort", "ultra"], "reuse"),
+            ]:
+                with self.subTest(current=current, query=query, extra=extra):
+                    thread["model"] = current
+                    rc, result = self.run_bridge("resolve-model", "--model", query, "--thread", tid, *extra)
+                    self.assertEqual((rc, result["status"], result["action"]), (0, "ok", action))
+                    self.assertEqual(result["model"], astra)
+
+            thread["id"] = "01a20000-0000-7000-8000-000000000099"
+            rc, result = self.run_bridge("resolve-model", "--model", astra, "--thread", tid)
+            self.assertEqual((rc, result["action"]), (0, "unknown"))
+
+    def test_resolve_model_requires_complete_visible_catalog(self) -> None:
+        first = {
+            "config/read": {"config": {"model": "custom"}},
+            "model/list": {"data": [{"model": "gpt-6.2-astra"}], "nextCursor": "more"},
+        }
+        second = {"model/list": {"data": [
+            {"model": "gpt-6.2-sol"}, {"model": "gpt-6.2-internal", "hidden": True},
+        ]}}
+        for page, expected in [(second, "ambiguous"), (first, "unavailable"), ({}, "unavailable")]:
+            with self.subTest(expected=expected), \
+                 mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
+                 mock.patch.object(cb, "_call_app_server_readonly", side_effect=[first, page]) as query:
+                rc, result = self.run_bridge("resolve-model", "--model", "GPT", "--cwd", str(self.root))
+                self.assertEqual((rc, result["status"]), (2, expected))
+                self.assertEqual(query.call_args.args[2][0][1]["cursor"], "more")
+                if expected == "ambiguous":
+                    self.assertCountEqual(result["candidates"], ["gpt-6.2-astra", "gpt-6.2-sol"])
 
     def test_new_init_only_and_effort_forwarding_for_app_server_and_exec(self) -> None:
         tid = "01a20000-0000-7000-8000-000000000091"

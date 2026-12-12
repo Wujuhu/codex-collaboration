@@ -216,15 +216,21 @@ python <技能根目录>/codex-collaboration/scripts/codex_bridge.py doctor
 
 ## 使用案例
 
-1. **请 Codex 介入。** 对你的 Agent 说：“请让 Codex 审查这份迁移方案，后续修改继续用同一个对话。”
+1. **请 Codex 介入。** 你可以说“请让 Codex 审查这份迁移方案”，也可以说“调用 GPT 模型审查这份方案”或“用 GPT-6.2 Astra 的 max 档审查这份方案”。这三种说法都可以调用本机 Codex。只讨论模型选型或询问如何接入 GPT API 时不会发起调用。
 2. **选择项目或对话。** 可在已有项目中开新对话，在指定路径注册新项目，不指定项目直接在最近聊天开始，或输入 Thread ID 续接。当前工作区在 Codex 中没有匹配项目时，Agent 才建议新建同名项目。项目列表同时显示项目名和路径。
 3. **打开共享对话。** Agent 创建线程或绑定你给出的 ID，并告诉你 Thread ID。你可以在 Codex App 的对应项目或最近聊天中手动点开。App 消费后续队列时，进度会显示在同一个对话里。
 4. **在 Codex App 直接介入。** 在对话输入框补一句：“迁移必须可回滚，保持现有 API 签名。”也可以随时提问或调整方向。对 App 已经打开的线程，继续由 App 消费队列并持有线程。
 5. **回到原 Agent 继续。** 对 Antigravity、Claude Code、Pi 或其他 Agent 说：“沿用这个约束，继续整理上线检查清单。”Agent 会先用 `sync` 读回你的补充和 Codex 的回复，再向同一个 Thread ID 发出下一轮请求。
 
+新对话沿用本机 Codex 的默认型号和思考强度。只说“调用 GPT”时，Agent 会核对默认型号是否为 GPT。若“GPT-6.2”同时匹配 Astra 和 Sol，Agent 会请你选择。新对话默认只读（`read-only`），明确要求修改文件时才使用工作区写入权限（`workspace-write`）。
+
+只指定型号时，若该型号不支持本机默认的思考强度，Agent 会采用该型号的推荐强度并告知你。若你明确指定的型号或强度不可用，Agent 会先请你选择。
+
+型号相同且思考强度符合要求时，继续原对话。`send` 无法切换型号或思考强度，因此换型号或指定不同强度时，Agent 默认带上必要上下文新开对话。若要保留原线程，请先在 Codex App 中切换到所需设置。
+
 ```mermaid
 flowchart LR
-    U["用户提出协作请求"] --> A["宿主 Agent 选择项目或 Thread ID"]
+    U["用户请 Codex 或 GPT 执行任务"] --> A["宿主 Agent 选择项目或 Thread ID"]
     A --> B["创建或绑定线程"]
     B --> C["用户在 Codex App 打开线程"]
     B --> S["宿主用 sync 读回新消息"]
@@ -244,7 +250,8 @@ flowchart LR
 | `doctor` | 报告选中的 Codex 可执行文件（优先同时支持 `queue` 与 `app-server`）、缺失能力提示及原生监听后端。 |
 | `projects --match PATH` | 列出 Desktop 项目并定位匹配当前工作区的项目。 |
 | `open-project --path PATH` | 请求 Codex Desktop 注册项目。按返回状态区分已确认注册、已提交启动请求和桌面不可用。 |
-| `new [--cwd PATH] [--title TITLE] [--model SLUG] [--effort LEVEL] (--message-file FILE \| --init-only)` | 创建符合默认显示条件的交互线程并自动通过 `thread/name/set` 命名，支持 `--model`/`--effort` 推理档位、`--timeout 0` 或快速 `--init-only` 初始化。省略 `--cwd` 可请求最近聊天。 |
+| `resolve-model --model NAME [--effort LEVEL] [--cwd PATH] [--thread ID]` | 只读查询当前可用模型，匹配“GPT”或指定型号并核对思考强度。返回可传给 `new` 的 `new_args`，提供 `--thread` 时还会建议是否沿用原线程。 |
+| `new [--cwd PATH] [--title TITLE] [--model SLUG] [--effort LEVEL] (--message-file FILE \| --init-only)` | 创建交互线程，通过 `thread/name/set` 设置侧边栏标题，执行首轮任务（支持 `--timeout 0`）或用 `--init-only` 快速初始化。`--model` 接受精确模型标识（slug），`--effort` 指定思考强度。省略 `--cwd` 可在最近聊天中创建。 |
 | `rename --thread ID --title TITLE` | 通过官方 `thread/name/set` 重命名已有本机线程，不抢占 Codex App 写锁。 |
 | `list [--cwd PATH] [--search TEXT] --limit 8` | 列出近期本机线程（支持按项目路径、关键词 `--search` 筛选及 `--skip` 分页），包括压缩历史。 |
 | `history --thread ID [--turns 5]` | 按 ID 回读已有线程的最近几轮对话、标题/项目元信息与初始同步游标（支持跨分片回退）。 |

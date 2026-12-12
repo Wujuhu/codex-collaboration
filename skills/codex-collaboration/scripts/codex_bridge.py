@@ -4,6 +4,7 @@ Subcommands:
   doctor        Discover native Codex and probe queue and app-server capabilities.
   projects      List registered Codex Desktop projects and check match against a workspace path.
   open-project  Create (if needed) and request Codex Desktop to open/register a workspace project.
+  resolve-model Match a model and reasoning effort before starting or continuing a thread.
   new           Start a new local Codex thread (under a project or as a projectless Recent chat).
   rename        Rename a local Codex thread via official `thread/name/set` without acquiring its writer lock.
   status        Diagnose a single delivery/turn status without mutating Codex state or taking a writer lock.
@@ -2128,6 +2129,21 @@ def _normalize_reasoning_effort(raw: str) -> str:
     return cleaned
 
 
+def _thread_model_settings(result: dict) -> tuple[str | None, str | None]:
+    """Codex versions may report settings on the response, the thread, or both."""
+    thread = result.get("thread")
+    thread = thread if isinstance(thread, dict) else {}
+    model = result.get("model") or thread.get("model")
+    effort = (
+        result.get("reasoningEffort") or result.get("reasoning_effort")
+        or thread.get("reasoningEffort") or thread.get("reasoning_effort")
+    )
+    return (
+        model if isinstance(model, str) and model else None,
+        effort if isinstance(effort, str) and effort else None,
+    )
+
+
 def _run_new_via_app_server(
     codex_exe: Path,
     codex_home: Path,
@@ -2401,12 +2417,9 @@ def _run_new_via_app_server(
         thread_id = tid
         source = thread.get("source")
         hint = thread.get("path")
-        eff_m = thread.get("model")
-        eff_e = thread.get("reasoningEffort") or thread.get("reasoning_effort")
         thread_source = source if isinstance(source, str) and source else None
         rollout_hint = hint if isinstance(hint, str) and hint else None
-        effective_model = eff_m if isinstance(eff_m, str) and eff_m else None
-        effective_reasoning_effort = eff_e if isinstance(eff_e, str) and eff_e else None
+        effective_model, effective_reasoning_effort = _thread_model_settings(result)
 
     def _recover_thread_reply() -> None:
         # A response already queued at the deadline or while the child exits still identifies
@@ -2442,6 +2455,8 @@ def _run_new_via_app_server(
             start_params["model"] = model
         thread_create_requested = True
         _remember_thread(_request(2, "thread/start", start_params, deadline))
+        if model and effective_model and effective_model.casefold() != model.casefold():
+            raise ValueError(f"Codex selected {effective_model} instead of {model}. No prompt was sent.")
         turn_params: dict = {
             "threadId": thread_id,
             "input": [{"type": "text", "text": prompt}],
@@ -3386,6 +3401,7 @@ def _call_app_server_readonly(
     timeout_sec: float = 10.0,
     *,
     experimental_api: bool = False,
+    cwd: Path | None = None,
 ) -> dict[str, dict | None]:
     """Run short-lived read-only JSON-RPC queries without thread/resume or writer locks."""
     results: dict[str, dict | None] = {method: None for method, _ in calls}
@@ -3401,6 +3417,7 @@ def _call_app_server_readonly(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
+            cwd=str(cwd) if cwd else None,
         )
     except OSError:
         return results
@@ -3543,6 +3560,141 @@ def _call_app_server_readonly(
         for w in started:
             w.join(0.2)
     return results
+
+
+def _read_model_catalog(exe: Path, home: Path, cwd: Path, page: dict | None) -> dict[str, dict] | None:
+    """A partial catalog could turn an ambiguous version into a false unique match."""
+    catalog: dict[str, dict] = {}
+    seen: set[str] = set()
+    while page and isinstance(page.get("data"), list):
+        for item in page["data"]:
+            if not isinstance(item, dict) or not isinstance(item.get("model"), str) or not item["model"]:
+                return None
+            if not item.get("hidden"):
+                catalog[item["model"]] = item
+        cursor = page.get("nextCursor")
+        if not cursor:
+            return catalog
+        if not isinstance(cursor, str) or cursor in seen or len(seen) >= 20:
+            return None
+        seen.add(cursor)
+        calls = [("model/list", {"cursor": cursor, "includeHidden": False})]
+        page = _call_app_server_readonly(exe, home, calls, cwd=cwd).get("model/list")
+    return None
+
+
+def _model_matches(query: str, catalog: dict[str, dict]) -> list[str]:
+    """Prefer an exact slug, then a normalized name, then a complete GPT version."""
+    exact = [slug for slug in catalog if slug.casefold() == query]
+    if exact:
+        return exact
+
+    def compact(name: object) -> str:
+        return re.sub(r"[\s_-]+", "", name.casefold()) if isinstance(name, str) else ""
+
+    key = compact(query)
+    if key[:1].isdigit():
+        key = "gpt" + key
+    matches = [
+        slug for slug, item in catalog.items()
+        if key and key in (compact(slug), compact(item.get("displayName")))
+    ]
+    if matches or not re.fullmatch(r"gpt\d+(?:\.\d+)*", key):
+        return matches
+    # A version alone can name a family. Never treat 6.20 as a variant of 6.2.
+    return [slug for slug in catalog if re.fullmatch(re.escape(key) + r"[a-z].*", compact(slug))]
+
+
+def _resolve_model(
+    query: str, effort: str | None, catalog: dict[str, dict], config: dict,
+    current_model: str | None = None,
+) -> dict:
+    query = query.strip().casefold()
+    default = config.get("model") or next((s for s, m in catalog.items() if m.get("isDefault")), None)
+    generic = query in ("gpt", "codex")
+    if generic:
+        choices = [s for s in catalog if query == "codex" or s.casefold().startswith("gpt-")]
+        preferred = current_model if current_model in choices else default
+        if preferred in choices:
+            choices = [preferred]
+        elif query == "codex":
+            choices = []
+    else:
+        choices = _model_matches(query, catalog)
+    if not choices:
+        return {"status": "not_found", "candidates": list(catalog)}
+    if len(choices) != 1:
+        return {"status": "ambiguous", "candidates": choices}
+
+    slug = choices[0]
+    model = catalog[slug]
+    supported = [
+        level["reasoningEffort"] for level in model.get("supportedReasoningEfforts") or []
+        if isinstance(level, dict) and isinstance(level.get("reasoningEffort"), str)
+    ]
+    recommended = model.get("defaultReasoningEffort")
+    inherited = config.get("model_reasoning_effort")
+    new_args = [] if generic and slug == default else ["--model", slug]
+    result = {"status": "ok", "model": slug, "new_args": new_args}
+    if effort is not None:
+        effort = effort.strip().casefold()
+        if effort not in supported:
+            return {"status": "unsupported_effort", "model": slug, "supported_efforts": supported}
+        new_args.extend(["--effort", effort])
+    elif inherited and supported and inherited not in supported:
+        if recommended not in supported:
+            return {"status": "unsupported_effort", "model": slug, "supported_efforts": supported}
+        effort = recommended
+        new_args.extend(["--effort", effort])
+        result["warning"] = f"{slug} does not support inherited effort {inherited}. Using {effort} for new threads."
+    else:
+        effort = inherited or recommended
+    result["effort"] = effort
+    return result
+
+
+def cmd_resolve_model(args: argparse.Namespace) -> int:
+    home = Path(_expand_and_clean_path(args.codex_home))
+    cwd = Path(_expand_and_clean_path(args.cwd)) if args.cwd else _pick_projectless_cwd(home)
+    exe = find_codex_exe(args.codex_bin)
+    if not exe:
+        _emit_json({"status": "unavailable", "error": "No local Codex executable found."})
+        return 2
+    calls = [
+        ("config/read", {"cwd": str(cwd), "includeLayers": False}),
+        ("model/list", {"includeHidden": False}),
+    ]
+    if args.thread:
+        calls.append(("thread/read", {"threadId": args.thread, "includeTurns": False}))
+    rpc = _call_app_server_readonly(exe, home, calls, cwd=cwd)
+    config = (rpc.get("config/read") or {}).get("config")
+    catalog = _read_model_catalog(exe, home, cwd, rpc.get("model/list"))
+    if not isinstance(config, dict) or catalog is None:
+        _emit_json({"status": "unavailable", "error": "Could not read Codex configuration and the complete model list."})
+        return 2
+
+    thread = rpc.get("thread/read") or {}
+    if not args.thread or not _meta_matches_thread(thread.get("thread", thread), args.thread):
+        thread = {}
+    current, current_effort = _thread_model_settings(thread)
+    result = _resolve_model(args.model, args.effort, catalog, config, current)
+    if args.thread and result["status"] == "ok":
+        # Queued messages use the thread settings. Only compare effort when explicitly requested.
+        if not current:
+            action = "unknown"
+        elif current != result["model"]:
+            action = "switch"
+        elif args.effort and not current_effort:
+            action = "unknown"
+        elif args.effort and current_effort != result["effort"]:
+            action = "switch"
+        else:
+            action = "reuse"
+            result["effort"] = current_effort
+            result.pop("warning", None)
+        result.update(action=action, thread_model=current, thread_effort=current_effort)
+    _emit_json(result)
+    return 0 if result["status"] == "ok" else 2
 
 
 def _thread_metadata_summary(codex_home: Path, thread_id: str, cwd: str | None = None) -> dict:
@@ -5032,6 +5184,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_doctor = sub.add_parser("doctor", help="Find Codex and report queue, App Server and watcher capabilities")
     p_doctor.add_argument("--codex-bin", default=None)
     p_doctor.set_defaults(func=cmd_doctor)
+
+    p_resolve = sub.add_parser("resolve-model", help="Check a model and effort without creating or resuming a thread")
+    p_resolve.add_argument("--model", required=True, help="GPT, a model name or slug, or Codex for the current default")
+    p_resolve.add_argument("--effort", help="Explicit reasoning level")
+    p_resolve.add_argument("--cwd", help="Target project path (omit for Recent)")
+    p_resolve.add_argument("--thread", help="Check whether this existing thread can be reused")
+    p_resolve.add_argument("--codex-home", default=str(default_codex_home()))
+    p_resolve.add_argument("--codex-bin", default=None)
+    p_resolve.set_defaults(func=cmd_resolve_model)
 
     p_projects = sub.add_parser(
         "projects", help="List registered Codex Desktop projects and check workspace match"

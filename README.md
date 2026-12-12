@@ -216,15 +216,21 @@ python <skills-root>/codex-collaboration/scripts/codex_bridge.py doctor
 
 ## Walkthrough
 
-1. **Bring in Codex.** Tell your host agent, “Ask Codex to review this migration plan, and keep using the same conversation as we revise it.”
+1. **Bring in Codex.** Say “Ask Codex to review this migration plan,” “Use GPT to review this plan,” or “Have GPT-6.2 Astra review this plan with max reasoning.” All three use local Codex. Discussing model options or asking how to integrate the GPT API does not trigger a call.
 2. **Choose where to work.** Start under an existing project, register a new project at a chosen path, use Recent without selecting a project, or enter a Thread ID to resume. The agent suggests a same-named project only when the current workspace has no match. The project picker shows the available projects and their paths.
 3. **Open the shared thread.** The agent creates the thread or binds to the supplied ID and reports the ID. Open it yourself in the relevant Codex App project or Recent list. Follow-up work appears in the same conversation as the app consumes queued requests.
 4. **Step in from Codex App.** Type directly in that thread, for example, “Keep the migration reversible and leave API signatures unchanged.” You can ask questions or redirect the work. For a thread already open in the app, let the app consume the queue and leave ownership of the thread with the app.
 5. **Continue with your host agent.** Tell Antigravity, Claude Code, Pi, or your other agent, “Use that constraint and continue with the rollout checklist.” The agent runs `sync` first, reads your note and Codex’s response, and sends the next request to the same Thread ID.
 
+New threads inherit the local Codex defaults for model and reasoning effort. For a generic GPT request, the agent checks that the default is a GPT model. If “GPT-6.2” matches both Astra and Sol, the agent asks you to choose. New threads default to `read-only`. The agent uses `workspace-write` when you explicitly request edits.
+
+If a named model cannot use the inherited reasoning effort, the agent uses the model's recommended level and tells you. If a model or effort you explicitly request is unavailable, the agent asks you to choose before sending the task.
+
+Follow-ups stay in the same thread when the model matches and the requested effort is compatible. Since `send` cannot change either setting, switching models or requesting a different effort starts a new thread with the necessary context by default. To keep the original thread, switch the settings in Codex App first.
+
 ```mermaid
 flowchart LR
-    U["User asks for Codex collaboration"] --> A["Host agent chooses a project or Thread ID"]
+    U["User asks Codex or GPT to do a task"] --> A["Host agent chooses a project or Thread ID"]
     A --> B["Create or bind the thread"]
     B --> C["User opens the thread in Codex App"]
     B --> S["Host reads new context with sync"]
@@ -244,7 +250,8 @@ Run the following subcommands with `python path/to/codex_bridge.py`, or `python3
 | `doctor` | Report the selected Codex binary (preferring full `queue` + `app-server` support), missing capabilities, and native watcher. |
 | `projects --match PATH` | List Desktop projects and identify the matching workspace. |
 | `open-project --path PATH` | Request project registration via Codex Desktop. Read the returned status to distinguish confirmed registration, a submitted launch, and an unavailable desktop. |
-| `new [--cwd PATH] [--title TITLE] [--model SLUG] [--effort LEVEL] (--message-file FILE \| --init-only)` | Create an eligible interactive thread, apply a sidebar title via `thread/name/set`, optionally override reasoning effort, and run either the first turn (supports `--timeout 0`) or a fast `--init-only` handshake. Omit `--cwd` for Recent. |
+| `resolve-model --model NAME [--effort LEVEL] [--cwd PATH] [--thread ID]` | Match a generic GPT request or a named model against available models and check the requested effort. This read-only lookup returns `new_args` for `new` and, with `--thread`, guidance on reusing the thread. |
+| `new [--cwd PATH] [--title TITLE] [--model SLUG] [--effort LEVEL] (--message-file FILE \| --init-only)` | Create an interactive thread, set its sidebar title via `thread/name/set`, and run the first turn (`--timeout 0` supported) or a fast `--init-only` handshake. Pass the exact model slug to `--model`. Set reasoning effort with `--effort`. Omit `--cwd` for Recent. |
 | `rename --thread ID --title TITLE` | Rename an existing local Codex thread via `thread/name/set` without acquiring its writer lock. |
 | `list [--cwd PATH] [--search TEXT] --limit 8` | List recent local threads (with optional workspace, keyword search, and `--skip` pagination) including compressed entries. |
 | `history --thread ID [--turns 5]` | Read recent turns, title/project metadata, and an initial sync cursor for an existing thread (App Server read with multi-shard rollout fallback). |
