@@ -217,16 +217,30 @@ python <技能根目录>/codex-collaboration/scripts/codex_bridge.py doctor
 ## 使用案例
 
 1. **请 Codex 介入。** 你可以说“请让 Codex 审查这份迁移方案”，也可以说“调用 GPT 模型审查这份方案”或“用 GPT-6.2 Astra 的 max 档审查这份方案”。这三种说法都可以调用本机 Codex。只讨论模型选型或询问如何接入 GPT API 时不会发起调用。
-2. **选择项目或对话。** 可在已有项目中开新对话，在指定路径注册新项目，不指定项目直接在最近聊天开始，或输入 Thread ID 续接。当前工作区在 Codex 中没有匹配项目时，Agent 才建议新建同名项目。项目列表同时显示项目名和路径。
-3. **打开共享对话。** Agent 创建线程或绑定你给出的 ID，并告诉你 Thread ID。你可以在 Codex App 的对应项目或最近聊天中手动点开。App 消费后续队列时，进度会显示在同一个对话里。
+2. **选择项目或对话。** 你明确指定的项目、路径、最近聊天或 Thread ID 优先。未指定时，只有恰好一个项目的路径与当前工作区完全一致，Agent 才会自动选中。没有匹配或匹配到多个项目时，会请你选择。
+3. **打开共享对话。** Agent 按任务给新对话命名，默认加上来源前缀，例如 `[CC] 审查迁移方案`。你可以在 Codex App 的对应项目或最近聊天中找到它。续聊时保留原标题。
 4. **在 Codex App 直接介入。** 在对话输入框补一句：“迁移必须可回滚，保持现有 API 签名。”也可以随时提问或调整方向。对 App 已经打开的线程，继续由 App 消费队列并持有线程。
 5. **回到原 Agent 继续。** 对 Antigravity、Claude Code、Pi 或其他 Agent 说：“沿用这个约束，继续整理上线检查清单。”Agent 会先用 `sync` 读回你的补充和 Codex 的回复，再向同一个 Thread ID 发出下一轮请求。
+
+普通短任务直接用 `new`。首轮耗时较长且指定了型号或思考强度时，Agent 优先在后台用 `new --timeout 0` 执行实际任务。若你更想尽早在 Codex App 打开对话并插话，可以先用 `new --init-only` 初始化，再用 `sync` 同步、`send` 投递任务。
 
 新对话沿用本机 Codex 的默认型号和思考强度。只说“调用 GPT”时，Agent 会核对默认型号是否为 GPT。若“GPT-6.2”同时匹配 Astra 和 Sol，Agent 会请你选择。新对话默认只读（`read-only`），明确要求修改文件时才使用工作区写入权限（`workspace-write`）。
 
 只指定型号时，若该型号不支持本机默认的思考强度，Agent 会采用该型号的推荐强度并告知你。若你明确指定的型号或强度不可用，Agent 会先请你选择。
 
-型号相同且思考强度符合要求时，继续原对话。`send` 无法切换型号或思考强度，因此换型号或指定不同强度时，Agent 默认带上必要上下文新开对话。若要保留原线程，请先在 Codex App 中切换到所需设置。
+设置相符时继续原对话。只调思考强度时会保留原型号，无法确认是否支持时先核实。队列消息无法改变型号、思考强度或沙箱权限。从只读审查转为修改代码时，需新建 `workspace-write` 线程，或由你在 Codex App 调整原线程设置后让 Agent 核对。
+
+切换型号、提升权限或重开对话前，Agent 会先对原线程执行 `sync`。新线程只带上目标、你新增的约束、已定结论、未决项和原 Thread ID。
+
+回复正文中提及 Codex 线程时，默认使用可读的线程名称（标题）而非一长串 Thread ID（除非你明确索要 ID）。回复末尾默认用你的语言加一行尾注，图形界面用 `<sub>...</sub>`，终端用 `*...*`。
+
+<sub>Codex · Payment · [AG] 审查支付回调 · gpt-6.2-astra (max) · 38s · 01a2501f-1bc8-7690-a917-d95cc7b6e7ec</sub>
+
+*Codex · Payment · [AG] 修复回调签名 · 新对话 · gpt-6.2-astra (high) · 可写 · 24s · 01a2501f-1bc8-7690-a917-d95cc7b6e7ec*
+
+位置（项目名或最近聊天）和标题以核实结果为准。仅在开新对话时显示“新对话”，继续旧对话时直接省略该字段。执行信息只取匹配 `turn_id` 的 `effective_model`、`effective_reasoning_effort`、`effective_sandbox` 和 `duration_ms`（或实测 `elapsed_ms`）。仅在确认 `workspace-write` 时标“可写”。默认省略只读标签和审批策略，缺失的字段直接略过，不从请求参数或其他轮次推断。
+
+你可以说“这次先让我选项目，标题不加前缀，尾注只显示模型和完整 Thread ID”，也可以隐藏整条尾注。新建时若 `desktop_source_eligible: true`，Agent 仍会提示可在 Codex App 打开。遇到回退、超时、历史缺口、投递不确定或无法确认写锁释放，也会简短说明。技能不另建配置文件，不跨会话保存这些要求，也不会在重启后自动恢复任务。
 
 ```mermaid
 flowchart LR
@@ -241,9 +255,33 @@ flowchart LR
     R --> S
 ```
 
+## 找回对话或继续等待
+
+可以直接说“找一下 Claude Code 参与的迁移方案审查，我改过标题。查查有没有结果，别重发。”也可以在仓库根目录运行下面的命令。将 `THREAD_ID` 和 `CORRELATION_ID` 换成原投递的 `thread_id` 和完整的 `correlation_id`。
+
+```sh
+python skills/codex-collaboration/scripts/codex_bridge.py recent --agent claude-code --cwd .
+python skills/codex-collaboration/scripts/codex_bridge.py pending --agent claude-code --cwd .
+python skills/codex-collaboration/scripts/codex_bridge.py recover --thread THREAD_ID --tag CORRELATION_ID --wait 150
+```
+
+`recent` 和 `pending` 按最近更新时间分批检查，每条对话默认读取末尾 512 KiB。`--limit` 指每批检查的对话数，实际命中可能更少或为零。可用 `--skip` 翻到更早的对话，或加 `--deep` 读取本批对话的全部可读记录。
+
+`recent --search "迁移方案"` 会匹配标题或带标记的任务正文。恢复时用 `matching_tasks` 中对应的 `tag`。只命中标题时，先用 `history` 确认目标轮次。多个轮次共用同一标记，或无法确认队列回执属于旧结果时，`recover` 会返回 `ambiguous`。
+
+`recover` 只核对原投递，不生成代表已读进度的同步游标。继续从原游标执行 `sync`，读回等待期间的插话。游标丢失时，先用 `history` 重建上下文，再采用它返回的游标。游标为空时只能预览。并行任务按 `thread_id` 分开保管同步游标、标记、回执和后台任务 ID，同一线程串行投递。
+
+`pending` 默认跳过初始化握手，为排队项附上 `last_turn_status` 和 `queue_likely_paused`（证据不足时为 `null`）。若 `queue_likely_paused` 为真，上一轮被中断，队列可能已暂停，请在 App 检查。若 `send` 超时且 `target_seen: false`、`enqueued: null`，投递结果未知，请按原标记核对。
+
+技能安装包仍只有 5 个文件，按需扫描 Codex 会话记录，不另建存储目录、配置文件或数据库，也没有后台常驻服务。缺少结束记录不能证明进程仍在运行。历史不全、已压缩或队列不可读时，可能无法确认结果。`recover` 不会重发消息或重启进程。
+
 ## 子命令速查
 
 以下子命令由 `python path/to/codex_bridge.py` 执行。macOS 和 Linux 上可按实际安装使用 `python3`。
+
+`new`、`send`、`queue` 均可用 `--agent HOST` 标明发送方。`new --title` 的默认前缀为 `antigravity` → `[AG]`、`claude-code` → `[CC]`、`pi` → `[Pi]`、`opencode` → `[OC]`、`codex` → `[Codex]`。可用 `--prefix LABEL` 自定义标题前缀，或用 `--no-prefix` 省略，两者互斥。旧脚本省略 `--agent` 时，桥接器不会猜测宿主。
+
+传入 `--agent` 后，桥接器会自动生成标记，也可以在每次投递时用 `--tag` 指定新的 UUID。例如 `--agent claude-code --tag <uuid>` 会生成 `cc.<uuid>`。请保留返回的完整 `correlation_id`，后续核对时原样传入。旧标记没有来源前缀时也用原值。标记在消息正文首行可见，不能用来验证发送者身份。
 
 | 子命令 | 用途 |
 | --- | --- |
@@ -251,18 +289,23 @@ flowchart LR
 | `projects --match PATH` | 列出 Desktop 项目并定位匹配当前工作区的项目。 |
 | `open-project --path PATH` | 请求 Codex Desktop 注册项目。按返回状态区分已确认注册、已提交启动请求和桌面不可用。 |
 | `resolve-model --model NAME [--effort LEVEL] [--cwd PATH] [--thread ID]` | 只读查询当前可用模型，匹配“GPT”或指定型号并核对思考强度。返回可传给 `new` 的 `new_args`，提供 `--thread` 时还会建议是否沿用原线程。 |
-| `new [--cwd PATH] [--title TITLE] [--model SLUG] [--effort LEVEL] (--message-file FILE \| --init-only)` | 创建交互线程，通过 `thread/name/set` 设置侧边栏标题，执行首轮任务（支持 `--timeout 0`）或用 `--init-only` 快速初始化。`--model` 接受精确模型标识（slug），`--effort` 指定思考强度。省略 `--cwd` 可在最近聊天中创建。 |
+| `new [--cwd PATH] [--title TITLE] [--agent HOST] [--tag UUID] [--prefix LABEL \| --no-prefix] [--model SLUG] [--effort LEVEL] (--message-file FILE \| --init-only)` | 创建交互线程，通过 `thread/name/set` 设置侧边栏标题，执行首轮任务（支持 `--timeout 0`）或用 `--init-only` 快速初始化。`--model` 接受精确模型标识（slug），`--effort` 指定思考强度。省略 `--cwd` 可在最近聊天中创建。 |
 | `rename --thread ID --title TITLE` | 通过官方 `thread/name/set` 重命名已有本机线程，不抢占 Codex App 写锁。 |
 | `list [--cwd PATH] [--search TEXT] --limit 8` | 列出近期本机线程（支持按项目路径、关键词 `--search` 筛选及 `--skip` 分页），包括压缩历史。 |
-| `history --thread ID [--turns 5]` | 按 ID 回读已有线程的最近几轮对话、标题/项目元信息与初始同步游标（支持跨分片回退）。 |
+| `recent [--agent HOST] [--cwd PATH] [--search TEXT] [--limit 5] [--skip 0] [--deep]` | 从标题前缀和消息标记查找 Agent 参与过的对话。手动改名后仍可通过消息标记查找。 |
+| `pending [--agent HOST] [--cwd PATH] [--limit 20] [--skip 0] [--deep] [--no-queue]` | 查找尚未确认结束或仍在排队的带标记投递。加 `--no-queue` 时只查历史。 |
+| `recover --thread ID --tag TAG [--queue-id ID] [--wait 150]` | 默认只核对一次原投递。若任务正在运行或排队，且没有队列暂停迹象或历史缺口，加 `--wait 150` 可继续等待最多 150 秒。 |
+| `history --thread ID [--turns 5]` | 优先从本地 rollout 跨分片读取对话和同步游标，按需补查标题、项目等信息。没有可读本地记录时，按需分页读取 App Server，结果仅供预览，无同步游标。 |
 | `status --thread ID [--tag TAG] [--queue-id ID]` | 非阻塞诊断指定 tag 投递、队列回执或最近观察到的回合状态（`completed`、`in_progress`、支持时返回 `queued`、`pending_or_unknown`、`gap`），并附带 `last_turn_status` 与 `queue_likely_paused` 诊断，不占写锁。 |
 | `find --thread ID` | 定位线程 rollout，可读时返回同步游标。 |
 | `sync --thread ID --cursor-file FILE` | 读取新记录的消息，返回下一页应使用的同步游标。 |
-| `queue --thread ID --tag TAG --message-file FILE` | 底层单次带标记入队命令；常规投递优先使用原子 `send`。 |
+| `queue --thread ID [--agent HOST] [--tag TAG] --message-file FILE` | 底层单次入队命令。常规投递优先使用原子 `send`。 |
 | `watch --thread ID --resume-state-file FILE` | 原生文件事件监听器，主要用于携带 `resume_state` 续挂超时任务。 |
-| `send --thread ID --cursor-file FILE --message-file FILE` | 全宿主默认投递命令：校验同步游标（遇缺口、未读人工插话或上一轮处于中断态时默认中止入队，可用 `--allow-interrupted` 显式放行），先启动原生监听，就绪后投递一次并等待结果。 |
+| `send --thread ID [--agent HOST] [--tag TAG] [--require-sandbox MODE] --cursor-file FILE --message-file FILE` | 启动监听，校验同步游标，投递一次并等待结果。发现历史缺口或未读的人工、Agent 消息时需先同步。上一轮中断也会拦截，明确要求放行时可加 `--allow-interrupted`。 |
 
-四个宿主均统一使用原子 `send` 作为常规投递路径（Antigravity 和 Claude Code 后台运行 `send`，Pi 及纯 Shell 宿主前台运行 `send`）。结果含有 `resume_state` 时，把**该对象**单独存入 `watch-resume.json`，然后运行 `watch --thread ID --resume-state-file watch-resume.json`。等待被中断后，先用 `status` 核对原投递状态再决定是否续挂 `watch`。处理完 `sync` 返回的一页消息后才推进独立的同步游标，`has_more` 为真时继续读下一页。
+修改代码时，可用 `send --require-sandbox workspace-write` 核对最近观察到的沙箱权限。权限不符（`sandbox_mismatch`）或无法确认（`sandbox_unknown`）时均不入队。这项检查不会改变权限。
+
+Antigravity 和 Claude Code 在后台运行 `send`，Pi 及纯 Shell 宿主同步运行。用已有的 `resume_state` 手动恢复时，先用 `status` 核对原投递。需要继续监听时，将该对象单独存入 `watch-resume.json`，再运行 `watch --thread ID --resume-state-file watch-resume.json`。读完 `sync` 返回的一页消息后才推进独立的同步游标，`has_more` 为真时继续读下一页。
 
 ## 设计边界与排查
 

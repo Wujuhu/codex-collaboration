@@ -297,6 +297,28 @@ class CodexBridgeRegressionTests(unittest.TestCase):
         self.assertEqual(sres["messages"][0]["text"], "human follow-up right after")
         self.assertEqual(sres["messages"][0]["origin"], "desktop_or_human")
 
+    def test_sync_collapses_input_copies_but_keeps_distinct_interjections(self) -> None:
+        tid = "01a20000-0000-7000-8000-000000000191"
+        tagged = "[codex-bridge-turn:pi.one]\nreview"
+
+        def item(identifier, text):
+            return _event("item_completed", item={"type": "UserMessage", "id": identifier,
+                                                  "content": [{"type": "Text", "text": text}]})
+
+        self.write_rollout(
+            tid, _event("task_started", turn_id="a"),
+            _message("user", tagged), _event("user_message", message=tagged), item("one", tagged),
+            _event("user_message", message="keep this", message_id="two"), item("two", "keep this"),
+            item("three", "keep this"), _event("user_message", message="also this"),
+            _event("task_complete", turn_id="a"), _event("task_started", turn_id="b"), item("two", "keep this"),
+        )
+        _, synced = self.run_bridge("sync", "--thread", tid, "--offset", "0")
+        self.assertEqual([m["text"] for m in synced["messages"]],
+                         ["review", "keep this", "keep this", "also this", "keep this"])
+        self.assertEqual(synced["messages"][0]["agent"], "pi")
+        _, history = self.run_bridge("history", "--thread", tid, "--turns", "1")
+        self.assertEqual([m["turn_id"] for m in history["messages"]], ["b"])
+
     def test_p1_2_sync_partial_line_and_pagination_and_null_json(self) -> None:
         tid = "01a20000-0000-7000-8000-00000000000c"
         rollout = self.sessions / f"rollout-2026-12-06T10-01-00-{tid}.jsonl"
@@ -383,8 +405,21 @@ class CodexBridgeRegressionTests(unittest.TestCase):
             match_path = "\\\\?\\" + match_path
         rc, ok_res = self.run_bridge("projects", "--match", match_path)
         self.assertEqual(rc, 0)
+        self.assertEqual(ok_res["match_count"], 1)
+        self.assertTrue(ok_res["auto_select"])
         self.assertIsNotNone(ok_res["matched_project"])
         self.assertEqual(Path(ok_res["matched_project"]["root_path"]), secondary_root)
+
+    def test_projects_does_not_auto_select_ambiguous_root(self) -> None:
+        projects = {key: {"id": key, "name": key, "rootPaths": [str(self.root)]} for key in ("p1", "p2")}
+        (self.codex_home / ".codex-global-state.json").write_text(
+            json.dumps({"local-projects": projects, "project-order": list(projects)}), encoding="utf-8"
+        )
+        rc, result = self.run_bridge("projects", "--match", str(self.root))
+        self.assertEqual(rc, 0)
+        self.assertEqual(result["match_count"], 2)
+        self.assertFalse(result["auto_select"])
+        self.assertIsNone(result["matched_project"])
 
     def test_p1_6_open_project_timeout_is_honest(self) -> None:
         fake_dir = self.root / "new_proj"
@@ -479,8 +514,16 @@ class CodexBridgeRegressionTests(unittest.TestCase):
                 _append(
                     rollout,
                     _event("task_started", turn_id="fast"),
+                    {"type": "turn_context", "payload": {
+                        "turn_id": "fast", "model": "gpt-5", "effort": "low",
+                        "sandbox_policy": {"type": "workspace-write"}, "approval_policy": "on-request",
+                    }},
                     _message("user", recorded_input),
-                    _event("task_complete", turn_id="fast", last_agent_message="immediate reply"),
+                    {"type": "turn_context", "payload": {
+                        "turn_id": "other", "model": "gpt-other", "effort": "high",
+                        "sandbox_policy": {"type": "read-only"}, "approval_policy": "never",
+                    }},
+                    _event("task_complete", turn_id="fast", last_agent_message="immediate reply", duration_ms=431),
                 )
                 return subprocess.CompletedProcess(
                     command, 0, f"Queued message {queue_id} for thread {tid}.\n", ""
@@ -495,6 +538,11 @@ class CodexBridgeRegressionTests(unittest.TestCase):
         self.assertEqual(rc, 0, result)
         self.assertEqual(result["status"], "completed")
         self.assertEqual(result["reply"], "immediate reply")
+        self.assertEqual(result["effective_model"], "gpt-5")
+        self.assertEqual(result["effective_reasoning_effort"], "low")
+        self.assertEqual(result["effective_sandbox"], "workspace-write")
+        self.assertEqual(result["effective_approval_policy"], "on-request")
+        self.assertEqual(result["duration_ms"], 431)
         self.assertEqual(result["correlation_id"], tag)
         self.assertTrue(result["enqueued"])
         self.assertEqual(result["queue_id"], queue_id)
@@ -521,6 +569,7 @@ class CodexBridgeRegressionTests(unittest.TestCase):
         self.assertLess(elapsed, 3, result)
         self.assertFalse(result["enqueued"])
         self.assertFalse(result["queue"]["enqueued"])
+        self.assertIsNone(result["resume_state"])
         self.assertIn("could not start queue executable", result["queue"]["error"])
 
     @unittest.skipUnless(_WATCH_SUPPORTED, "send requires a native file-event backend")
@@ -591,7 +640,8 @@ class CodexBridgeRegressionTests(unittest.TestCase):
             self.assertEqual(body, "continue when ready")
             self.assertRegex(marker, r"^\[codex-bridge-turn:[A-Za-z0-9._-]+\]$")
             tag = marker[len("[codex-bridge-turn:"):-1]
-            _append(rollout, _event("task_started", turn_id="slow"), _message("user", message))
+            _append(rollout, _event("task_started", turn_id="slow"), _message("user", message),
+                    {"type": "turn_context", "payload": {"turn_id": "slow", "model": "gpt-5", "effort": "high"}})
             raise subprocess.TimeoutExpired(command, 0.05)
 
         with mock.patch.object(cb, "find_codex_exe", return_value=executable), \
@@ -617,6 +667,8 @@ class CodexBridgeRegressionTests(unittest.TestCase):
         self.assertEqual(rc, 0, completed)
         self.assertEqual(completed["correlation_id"], tag)
         self.assertEqual(completed["reply"], "reply after resume")
+        self.assertEqual(completed["effective_model"], "gpt-5")
+        self.assertEqual(completed["effective_reasoning_effort"], "high")
         self.assertEqual(completed["end_offset"], result["end_offset"] + len(final))
 
     @unittest.skipUnless(_WATCH_SUPPORTED, "send requires a native file-event backend")
@@ -1122,6 +1174,7 @@ class CodexBridgeRegressionTests(unittest.TestCase):
                 self.assertEqual(result["status"], "completed")
                 self.assertEqual(result["project_membership"], membership)
                 self.assertEqual(result["project_id"], "p1" if membership == "project" else None)
+                self.assertEqual(result["project_name"], "current" if membership == "project" else None)
                 self.assertEqual(process.call_args.kwargs["env"]["CODEX_HOME"], str(self.codex_home))
 
     def test_new_and_queue_reject_invalid_utf8_message_files_before_launch(self) -> None:
@@ -1324,7 +1377,18 @@ class CodexBridgeRegressionTests(unittest.TestCase):
 
     def test_new_via_app_server_creates_desktop_visible_thread_and_releases_lock(self) -> None:
         tid = "01a20000-0000-7000-8000-000000000060"
-        rollout = self.write_rollout(tid)
+        rollout = self.write_rollout(
+            tid, _event("task_started", turn_id="requested-turn"),
+            {"type": "turn_context", "payload": {
+                "turn_id": "requested-turn", "model": "gpt-5", "effort": "low",
+                "sandbox_policy": {"type": "read-only"},
+            }},
+            _event("task_complete", turn_id="requested-turn"),
+        )
+        first_end = rollout.stat().st_size
+        _append(rollout, _event("task_started", turn_id="next"), _message("user", "follow-up"),
+                {"type": "turn_context", "payload": {"turn_id": "next", "model": "later-model"}},
+                _event("task_complete", turn_id="next", duration_ms=9999))
         lock_file = self.codex_home / "thread-writer-locks" / f"{tid}.lock"
         lock_file.parent.mkdir(parents=True, exist_ok=True)
         lock_file.write_text("locked", encoding="utf-8")
@@ -1350,6 +1414,7 @@ class CodexBridgeRegressionTests(unittest.TestCase):
                         "id": req_id,
                         "result": {
                             "model": "gpt-5", "reasoningEffort": "high",
+                            "sandbox": {"type": "readOnly"}, "approvalPolicy": "never",
                             "thread": {"id": tid, "source": "vscode", "path": str(rollout)},
                         },
                     }).encode("utf-8") + b"\n")
@@ -1373,7 +1438,7 @@ class CodexBridgeRegressionTests(unittest.TestCase):
                     }, ensure_ascii=False).encode("utf-8") + b"\n")
                     self.out_queue.append(json.dumps({
                         "method": "turn/completed",
-                        "params": {"threadId": tid, "turn": {"id": "requested-turn", "status": "completed"}},
+                        "params": {"threadId": tid, "turn": {"id": "requested-turn", "status": "completed", "durationMs": 1729}},
                     }).encode("utf-8") + b"\n")
                 elif method == "thread/unsubscribe":
                     if lock_file.exists():
@@ -1456,8 +1521,12 @@ class CodexBridgeRegressionTests(unittest.TestCase):
         self.assertEqual(sent_requests[2]["params"]["sandbox"], "read-only")
         self.assertEqual(sent_requests[2]["params"]["approvalPolicy"], "never")
         self.assertNotIn("effort", sent_requests[3]["params"])
+        self.assertEqual(result["cursor"], cb._make_rollout_cursor(rollout, first_end))
         self.assertEqual(result["effective_model"], "gpt-5")
-        self.assertEqual(result["effective_reasoning_effort"], "high")
+        self.assertEqual(result["effective_reasoning_effort"], "low")
+        self.assertEqual(result["effective_sandbox"], "read-only")
+        self.assertNotIn("effective_approval_policy", result)
+        self.assertEqual(result["duration_ms"], 1729)
         self.assertEqual(created_procs[0].kwargs["env"]["CODEX_HOME"], str(self.codex_home))
 
         # A different model confirmed by thread/start must never receive the task.
@@ -1470,7 +1539,9 @@ class CodexBridgeRegressionTests(unittest.TestCase):
                 "--sandbox", "workspace-write",
             )
         self.assertNotEqual(rc, 0)
-        self.assertEqual(result["effective_model"], "gpt-5")
+        self.assertNotIn("effective_model", result)
+        self.assertIn("Codex selected gpt-5", result["error"])
+        self.assertEqual(result["cursor"]["offset"], 0)
         self.assertEqual(sent_requests[2]["params"]["sandbox"], "workspace-write")
         self.assertNotIn("turn/start", [r.get("method") for r in sent_requests])
         self.assertEqual(sent_requests[-1]["method"], "thread/unsubscribe")
@@ -1764,6 +1835,108 @@ class CodexBridgeRegressionTests(unittest.TestCase):
         self.assertTrue(opened["created_dir"])
         self.assertTrue(new_proj.is_dir())
 
+    def test_agent_markers_are_independent_of_title_prefix_and_survive_exec_fallback(self) -> None:
+        tid = "01a20000-0000-7000-8000-000000000131"
+        stream = _jsonl({"type": "thread.started", "thread_id": tid}, {"type": "turn.completed"}).decode("utf-8")
+        with mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
+             mock.patch.object(cb, "_supports_app_server_stdio", return_value=True), \
+             mock.patch.object(cb, "_run_new_via_app_server", return_value=(0, {"status": "completed"})) as start, \
+             mock.patch.object(cb.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stream, "")) as run:
+            rc, result = self.run_bridge(
+                "new", "--cwd", str(self.root), "--title", "Task", "--no-prefix", "--agent", "claude-code", "--init-only"
+            )
+            self.assertEqual(rc, 0, result)
+            tag = result["correlation_id"]
+            self.assertRegex(tag, r"^cc\.[0-9a-f]{32}$")
+            self.assertEqual(start.call_args.kwargs["title"], "Task")
+            self.assertEqual(start.call_args.kwargs["prompt"], f"[codex-bridge-turn:{tag}]\n{cb._INIT_ONLY_PROMPT}")
+            start.return_value = (1, {"_fallback_eligible": True, "error": "unsupported"})
+            rc, result = self.run_bridge(
+                "new", "--cwd", str(self.root), "--agent", "ag", "--tag", "request",
+                "--title", "Task", "--prefix", "Team", "--prompt", "inspect",
+            )
+            self.assertEqual(rc, 0, result)
+            self.assertEqual(result["correlation_id"], "ag.request")
+            self.assertEqual(start.call_args.kwargs["title"], "[Team] Task")
+            self.assertEqual(start.call_args.kwargs["prompt"], "[codex-bridge-turn:ag.request]\ninspect")
+            self.assertEqual(run.call_args.kwargs["input"], start.call_args.kwargs["prompt"])
+
+    def test_agent_tags_preserve_markers_and_reject_conflicts_before_dispatch(self) -> None:
+        tid = "01a20000-0000-7000-8000-000000000132"
+        with mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
+             mock.patch.object(cb.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+            for agent, prefix, host in [
+                ("CC", "cc", "claude-code"), ("antigravity", "ag", "antigravity"),
+                ("pi", "pi", "pi"), ("opencode", "oc", "opencode"),
+                ("codex", "codex", "codex"), ("My Tool", "agent.my-tool", "my-tool"),
+            ]:
+                with self.subTest(agent=agent):
+                    tag = f"{prefix}.abc"
+                    text = f"[codex-bridge-turn:{tag}]\noriginal"
+                    rc, result = self.run_bridge("queue", "--thread", tid, "--message", text, "--agent", agent, "--tag", tag)
+                    self.assertEqual(rc, 0, result)
+                    self.assertEqual(result["correlation_id"], tag)
+                    self.assertEqual(cb._agent_from_tag(tag), host)
+                    self.assertEqual(run.call_args.args[0][-1], text)
+            run.reset_mock()
+            for flags in (["--tag", "oc.xyz"], ["--tag", "x" * 128], ["--tag", "cc.different"]):
+                rc, result = self.run_bridge(
+                    "queue", "--thread", tid, "--agent", "cc", *flags, "--message", "[codex-bridge-turn:cc.abc]\nbody"
+                )
+                self.assertEqual(rc, 2, result)
+                self.assertFalse(result["enqueued"])
+            run.assert_not_called()
+
+    @unittest.skipUnless(_WATCH_SUPPORTED, "send requires a native file-event backend")
+    def test_agent_changes_since_sync_require_resync_and_both_history_sources_identify_sender(self) -> None:
+        tid = "01a20000-0000-7000-8000-000000000133"
+        rollout = self.write_rollout(tid)
+        _, found = self.run_bridge("find", "--thread", tid)
+        cursor = json.dumps(found["cursor"])
+        tagged = "[codex-bridge-turn:oc.a1]\nnew input"
+        _append(rollout, _message("user", tagged))
+        with mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
+             mock.patch.object(cb, "_run_queue") as enqueue:
+            rc, result = self.run_bridge(
+                "send", "--thread", tid, "--agent", "pi", "--tag", "b2", "--cursor", cursor, "--message", "follow up"
+            )
+            self.assertEqual((rc, result["status"], result["reason"]), (2, "resync_required", "unseen_agent_messages"))
+            self.assertEqual(result["correlation_id"], "pi.b2")
+            self.assertEqual(result["unseen_agent_messages"], 1)
+            self.assertFalse(result["enqueued"])
+            enqueue.assert_not_called()
+        _, synced = self.run_bridge("sync", "--thread", tid, "--cursor", cursor)
+        _, local = self.run_bridge("history", "--thread", tid, "--rollout-only")
+        rpc = cb._extract_app_server_turns_messages([{"id": "t", "items": [{"type": "userMessage", "text": tagged}]}])
+        for message in (synced["messages"][0], local["messages"][0], rpc[0]):
+            self.assertEqual((message["origin"], message["agent"], message["text"]), ("bridge", "opencode", "new input"))
+        legacy = cb._sync_message(_jsonl(_message("user", "[codex-bridge-turn:legacy.abc]\nrequest")))
+        self.assertEqual(legacy["correlation_id"], "legacy.abc")
+        self.assertIsNone(legacy["agent"])
+
+    def test_new_title_uses_host_prefix_unless_overridden(self) -> None:
+        with mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
+             mock.patch.object(cb, "_supports_app_server_stdio", return_value=True), \
+             mock.patch.object(cb, "_run_new_via_app_server", return_value=(0, {"status": "completed"})) as start:
+            for agent, title, flags, expected in [
+                ("claude-code", "Task", [], "[CC] Task"),
+                ("antigravity", "Task", [], "[AG] Task"),
+                ("pi", "Task", [], "[Pi] Task"),
+                ("opencode", "Task", [], "[OC] Task"),
+                ("codex", "Task", [], "[Codex] Task"),
+                ("unknown", "Task", [], "Task"),
+                ("claude-code", "[CC] Task", [], "[CC] Task"),
+                ("claude-code", "Task", ["--prefix", "Team"], "[Team] Task"),
+                ("claude-code", "Task", ["--prefix", "[Team]"], "[Team] Task"),
+                ("claude-code", "Task", ["--no-prefix"], "Task"),
+            ]:
+                with self.subTest(agent=agent, title=title, flags=flags):
+                    rc, result = self.run_bridge(
+                        "new", "--cwd", str(self.root), "--agent", agent, "--title", title, "--init-only", *flags
+                    )
+                    self.assertEqual(rc, 0, result)
+                    self.assertEqual(start.call_args.kwargs["title"], expected)
+
     def test_new_with_title_sets_thread_name_before_unsubscribe(self) -> None:
         tid = "01a20000-0000-7000-8000-000000000070"
         rollout = self.write_rollout(tid)
@@ -1841,12 +2014,25 @@ class CodexBridgeRegressionTests(unittest.TestCase):
             def kill(self) -> None:
                 self.returncode = -9
 
+        title_waits = []
+        original_get = cb.queue_mod.Queue.get
+
+        def record_deadline(channel, *args, **kwargs):
+            item = original_get(channel, *args, **kwargs)
+            if isinstance(item, dict) and item.get("id") == 6:
+                title_waits.append(kwargs.get("timeout"))
+            return item
+
         with mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
              mock.patch.object(cb, "_supports_app_server_stdio", return_value=True), \
+             mock.patch.object(cb.queue_mod.Queue, "get", record_deadline), \
              mock.patch.object(cb.subprocess, "Popen", side_effect=FakeProc):
             rc, result = self.run_bridge(
-                "new", "--cwd", str(self.root), "--title", "  修复  登录超时\n重连 ", "--prompt", "check"
+                "new", "--cwd", str(self.root), "--title", "  修复  登录超时\n重连 ",
+                "--prompt", "check", "--timeout", "0",
             )
+        self.assertEqual(len(title_waits), 1)
+        self.assertTrue(0 < title_waits[0] <= 5)
 
         self.assertEqual(rc, 0)
         self.assertEqual(result["status"], "completed")
@@ -2041,6 +2227,7 @@ class CodexBridgeRegressionTests(unittest.TestCase):
             self.assertEqual(res_ok["title"], "排查 Redis 连接池泄漏")
             methods = [m.get("method") for m in sent_requests]
             self.assertEqual(methods, ["initialize", "initialized", "thread/name/set"])
+            self.assertEqual(sent_requests[-1]["params"]["name"], res_ok["title"])
             self.assertNotIn("thread/resume", methods)
 
             fail_rpc = True
@@ -2105,8 +2292,59 @@ class CodexBridgeRegressionTests(unittest.TestCase):
         self.assertEqual(result["status"], "resync_required")
         self.assertEqual(result["reason"], "unseen_human_messages")
         self.assertEqual(result["unseen_human_messages"], 1)
+        self.assertIsNone(result["resume_state"])
         self.assertFalse(result["enqueued"])
         queue_proc.assert_not_called()
+
+    @unittest.skipUnless(_WATCH_SUPPORTED, "native file events unavailable")
+    def test_send_reads_both_event_inputs_after_the_pause_check(self) -> None:
+        tid = "01a20000-0000-7000-8000-000000000192"
+        for event, reason in [
+            (_event("user_message", message="new constraint"), "unseen_human_messages"),
+            (_event("item_completed", item={"type": "userMessage", "text": "[codex-bridge-turn:pi.x]\nhi"}),
+             "unseen_agent_messages"),
+        ]:
+            path = self.write_rollout(tid)
+            cursor = self.run_bridge("find", "--thread", tid)[1]["cursor"]
+
+            def inspect(*args, **kwargs):
+                _append(path, event)
+                return {}
+
+            with mock.patch.object(cb, "_prepare_queue", return_value=["codex", "queue"]), \
+                 mock.patch.object(cb, "_inspect_last_turn_state", side_effect=inspect), \
+                 mock.patch.object(cb, "_run_queue") as queue:
+                rc, result = self.run_bridge("send", "--thread", tid, "--message", "next",
+                                             "--cursor", json.dumps(cursor), "--timeout", "1")
+            self.assertEqual((rc, result["status"], result["reason"]), (2, "resync_required", reason))
+            self.assertIsNone(result["resume_state"])
+            queue.assert_not_called()
+
+    @unittest.skipUnless(_WATCH_SUPPORTED, "native file events unavailable")
+    def test_send_requires_observed_sandbox_and_does_not_misreport_lost_receipts(self) -> None:
+        tid = "01a20000-0000-7000-8000-000000000193"
+        path = self.write_rollout(tid)
+        args = ("send", "--thread", tid, "--message", "edit", "--require-sandbox", "workspace-write",
+                "--timeout", "0.2")
+        with mock.patch.object(cb, "_prepare_queue", return_value=["codex", "queue"]), \
+             mock.patch.object(cb, "_run_queue", return_value=(1, {"enqueued": None})) as queue:
+            for mode, status in [(None, "sandbox_unknown"), ("readOnly", "sandbox_mismatch")]:
+                if mode:
+                    _append(path, {"type": "turn_context", "payload": {"turn_id": "old", "sandboxPolicy": {"type": mode}}})
+                rc, result = self.run_bridge(*args)
+                self.assertEqual((rc, result["status"]), (2, status))
+                self.assertIs(result["enqueued"], False)
+                self.assertIsNone(result["resume_state"])
+                self.assertNotIn("effective_sandbox", result)
+            queue.assert_not_called()
+            _append(path, {"type": "turn_context", "payload": {"turn_id": "new", "sandbox": "workspace-write"}})
+            rc, result = self.run_bridge(*args)
+            queue.assert_called_once()
+        self.assertEqual((rc, result["status"], result["target_seen"]), (1, "timeout", False))
+        self.assertIsNone(result["enqueued"])
+        self.assertNotIn("queue_likely_paused", result)
+        self.assertIn("uncertain", result["diagnosis"])
+        self.assertIsNotNone(result["resume_state"])
 
     def test_new_with_title_attempts_rename_even_when_first_turn_times_out(self) -> None:
         tid = "01a20000-0000-7000-8000-000000000075"
@@ -2346,6 +2584,212 @@ class CodexBridgeRegressionTests(unittest.TestCase):
         self.assertEqual(res_c["status"], "completed")
         self.assertEqual(res_c["reply"], "all clear")
 
+    def test_recover_checks_only_the_original_tag_without_writing_or_resending(self) -> None:
+        tid = "01a20000-0000-7000-8000-000000000181"
+        rollout = self.write_rollout(
+            tid,
+            {"type": "turn_context", "payload": {"turn_id": "other", "model": "unrelated"}},
+            _message("assistant", "unrelated answer"),
+            _event("task_complete", turn_id="other"),
+            _event("task_started", turn_id="target"),
+            _event("user_message", message="[codex-bridge-turn:old-tag]\ncheck", queue_id="q-old"),
+        )
+        args = ("recover", "--thread", tid, "--tag", "old-tag", "--queue-id", "q-old")
+        before = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+        with mock.patch.object(cb, "_run_watch") as watch, mock.patch.object(cb, "_run_queue") as queue:
+            rc, result = self.run_bridge(*args)
+            self.assertEqual((rc, result["status"], result["turn_id"]), (0, "in_progress", "target"))
+            self.assertEqual(result["resume_state"]["turn_fields"], {})
+            self.assertIsNone(result["resume_state"]["last_final_answer"])
+            self.assertEqual(before, {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
+            _append(rollout, _event("task_complete", turn_id="target", last_agent_message="right"),
+                    _event("task_started", turn_id="later"), _event("task_complete", turn_id="later", last_agent_message="wrong"))
+            rc, result = self.run_bridge(*args, "--wait", "2")
+            self.assertEqual((rc, result["status"], result["reply"]), (0, "completed", "right"))
+            self.assertEqual(result["queue_id"], "q-old")
+            self.assertNotIn("effective_model", result)
+            watch.assert_not_called()
+            queue.assert_not_called()
+
+    def test_recover_rejects_conflicting_running_receipt_before_wait(self) -> None:
+        tid = "01a20000-0000-7000-8000-000000000196"
+        self.write_rollout(tid, _event("task_started", turn_id="running"),
+                           _event("user_message", message="[codex-bridge-turn:cc.run]\nwork", queue_id="actual"))
+        with mock.patch.object(cb, "_run_watch", return_value=(1, {"status": "timeout"})) as watch:
+            for wait in ("0", "1"):
+                with self.subTest(wait=wait):
+                    rc, result = self.run_bridge("recover", "--thread", tid, "--tag", "cc.run",
+                                                 "--queue-id", "wrong", "--wait", wait)
+                    self.assertEqual((rc, result["status"]), (2, "ambiguous"))
+                    self.assertIsNone(result.get("resume_state"))
+            watch.assert_not_called()
+
+    def test_pending_and_recover_distinguish_receipts_for_a_reused_tag(self) -> None:
+        tid = "01a20000-0000-7000-8000-000000000197"
+        marker = "[codex-bridge-turn:cc.same]\nwork"
+        path = self.write_rollout(tid, _event("task_started", turn_id="first"),
+                                  _event("user_message", message=marker, queueId="old"))
+        entries = [{"id": "old", "input": marker}, {"id": "new", "input": marker}]
+        args = ("recover", "--thread", tid, "--tag", "cc.same")
+        with mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
+             mock.patch.object(cb, "_queue_snapshots", return_value={tid: ("checked", entries)}):
+            active = self.run_bridge("pending")[1]["tasks"]
+            self.assertCountEqual([(t["status"], t["queue_id"]) for t in active],
+                                  [("in_progress", "old"), ("queued", "new")])
+            _append(path, _event("task_complete", turn_id="first", last_agent_message="old answer"))
+            task, = self.run_bridge("pending")[1]["tasks"]
+            self.assertEqual((task["status"], task["queue_id"]), ("queued", "new"))
+            for receipt in ("new", None):
+                entries[-1]["id"] = receipt
+                rc, result = self.run_bridge(*args)
+                self.assertEqual((rc, result["status"]), (2, "ambiguous"))
+                self.assertNotIn("reply", result)
+            self.assertEqual(self.run_bridge(*args, "--queue-id", "old")[1]["reply"], "old answer")
+            entries.pop()
+            self.assertEqual(self.run_bridge(*args)[1]["reply"], "old answer")
+
+    def test_recover_never_attaches_an_unverified_receipt_to_an_old_answer(self) -> None:
+        tid = "01a20000-0000-7000-8000-000000000188"
+        self.write_rollout(tid, _event("task_started", turn_id="old"),
+                           _message("user", "[codex-bridge-turn:cc.old]\noriginal"),
+                           _event("task_complete", turn_id="old", last_agent_message="old result"))
+        args = ("recover", "--thread", tid, "--tag", "cc.old")
+        rc, result = self.run_bridge(*args, "--queue-id", "unverified")
+        self.assertEqual((rc, result["status"]), (2, "ambiguous"))
+        self.assertIsNone(result.get("queue_id"))
+        self.assertNotIn("reply", result)
+        with mock.patch.object(cb, "_probe_queue_list", return_value=("checked", {"id": "new"})):
+            self.assertEqual(self.run_bridge(*args)[1]["status"], "ambiguous")
+        self.assertEqual(self.run_bridge(*args)[1]["reply"], "old result")
+
+    @unittest.skipUnless(_WATCH_SUPPORTED, "native file events unavailable")
+    def test_recover_wait_checks_the_tail_for_reused_tags_and_blocked_shards(self) -> None:
+        tid = "01a20000-0000-7000-8000-000000000189"
+        marker = _message("user", "[codex-bridge-turn:same]\nwork")
+        watch = cb._run_watch
+        for status in ("ambiguous", "gap"):
+            path = self.write_rollout(tid, _event("task_started", turn_id="first"), marker)
+
+            def finish(*args, **kwargs):
+                _append(path, _event("task_complete", turn_id="first", last_agent_message="first answer"))
+                if status == "ambiguous":
+                    _append(path, _event("task_started", turn_id="second"), marker)
+                else:
+                    path.with_name(path.name.replace("T11-00", "T11-01") + ".zst").write_bytes(b"compressed")
+                return watch(*args, **kwargs)
+
+            with mock.patch.object(cb, "_run_watch", side_effect=finish) as wait:
+                rc, result = self.run_bridge("recover", "--thread", tid, "--tag", "same", "--wait", "1")
+            wait.assert_called_once()
+            self.assertEqual((rc, result["status"]), (2, status))
+            self.assertNotIn("reply", result)
+            if status == "gap":
+                self.assertTrue(result["gap"] and result["blocked"] and result["gaps"])
+
+    def test_recover_never_waits_on_failed_aborted_unknown_paused_or_missing_rollouts(self) -> None:
+        tid = "01a20000-0000-7000-8000-000000000182"
+        rollout = self.write_rollout(tid)
+        with mock.patch.object(cb, "_run_watch") as watch:
+            for tag, kind in (("failed", "turn_failed"), ("aborted", "turn_aborted")):
+                _append(rollout, _event("task_started", turn_id=tag),
+                        _message("user", f"[codex-bridge-turn:{tag}]\ntask"), _event(kind, turn_id=tag))
+                rc, result = self.run_bridge("recover", "--thread", tid, "--tag", tag, "--wait", "1")
+                self.assertEqual((rc, result["status"]), (1, tag))
+            _, result = self.run_bridge("recover", "--thread", tid, "--tag", "unknown", "--wait", "1")
+            self.assertEqual(result["status"], "pending_or_unknown")
+            with mock.patch.object(cb, "_probe_queue_list", return_value=("checked", {"id": "q"})):
+                _, result = self.run_bridge("recover", "--thread", tid, "--tag", "next", "--wait", "1")
+                self.assertEqual(result["status"], "queued")
+                self.assertTrue(result["queue_likely_paused"])
+                self.assertFalse(result["target_seen"])
+                self.assertNotIn("turn_id", result)
+                _, missing = self.run_bridge("recover", "--thread", tid[:-1] + "3", "--tag", "other", "--wait", "1")
+                self.assertEqual(missing["status"], "queued")
+                self.assertIsNone(missing["resume_state"])
+            watch.assert_not_called()
+
+    @unittest.skipUnless(_WATCH_SUPPORTED, "native file events unavailable")
+    def test_recover_waits_in_memory_for_queued_or_running_turn(self) -> None:
+        tid = "01a20000-0000-7000-8000-000000000184"
+        run_watch = cb._run_watch
+        for queued in (True, False):
+            with self.subTest(queued=queued):
+                rollout = self.write_rollout(tid)
+                start = (
+                    _event("task_started", turn_id="target"),
+                    {"type": "turn_context", "payload": {"turn_id": "target", "model": "requested"}},
+                    _event("user_message", message="[codex-bridge-turn:agent.pi.abc]\ncheck",
+                           queue_id=None if queued else "q"),
+                )
+                if not queued:
+                    _append(rollout, *start)
+
+                def complete_after_check(args, **kwargs):
+                    self.assertIsNone(args.resume_state_file)
+                    self.assertEqual(json.loads(args.resume_state)["correlation_id"], "agent.pi.abc")
+                    self.assertNotIn("on_ready", kwargs)
+                    if queued:
+                        _append(rollout, _event("task_started", turn_id="unrelated"),
+                                _event("task_complete", turn_id="unrelated", last_agent_message="wrong"), *start)
+                    _append(rollout, _event("task_complete", turn_id="target", last_agent_message="ok"))
+                    return run_watch(args, **kwargs)
+
+                with mock.patch.object(cb, "_probe_queue_list", return_value=("checked", {"id": "q"})), \
+                     mock.patch.object(cb, "_run_watch", side_effect=complete_after_check) as watch:
+                    rc, result = self.run_bridge(
+                        "recover", "--thread", tid, "--tag", "agent.pi.abc", "--queue-id", "q", "--wait", "1"
+                    )
+                watch.assert_called_once()
+                self.assertEqual((rc, result["status"], result["reply"]), (0, "completed", "ok"))
+                self.assertEqual((result["queue_id"], result["effective_model"]), ("q", "requested"))
+
+    def test_recover_does_not_wait_or_claim_completion_across_missing_history(self) -> None:
+        tid = "01a20000-0000-7000-8000-000000000185"
+        self.write_rollout(tid, _event("task_started", turn_id="t"), _message("user", "[codex-bridge-turn:old]\nhi"))
+        (self.sessions / f"rollout-2026-12-06T11-01-00-{tid}.jsonl.zst").write_bytes(b"compressed")
+        with mock.patch.object(cb, "_run_watch") as watch:
+            for complete in (False, True):
+                if complete:
+                    (self.sessions / f"rollout-2026-12-06T11-02-00-{tid}.jsonl").write_bytes(_jsonl(
+                        {"type": "session_meta", "payload": {"id": tid}},
+                        _event("task_complete", turn_id="t", last_agent_message="unverified"),
+                    ))
+                rc, result = self.run_bridge("recover", "--thread", tid, "--tag", "old", "--wait", "1")
+                self.assertEqual((rc, result["status"]), (2, "gap"))
+                self.assertTrue(result["gap"])
+                self.assertNotIn("reply", result)
+            watch.assert_not_called()
+
+    def test_recover_does_not_mix_queue_receipt_and_tag_from_different_entries(self) -> None:
+        tid = "01a20000-0000-7000-8000-000000000186"
+        self.write_rollout(tid)
+        rows = [
+            {"id": "receipt", "input": "[codex-bridge-turn:wrong]\none"},
+            {"id": "other", "input": "[codex-bridge-turn:target]\ntwo"},
+        ]
+        with mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
+             mock.patch.object(cb, "_call_app_server_readonly", return_value={"thread/queue/list": {"data": rows}}), \
+             mock.patch.object(cb, "_run_watch") as watch:
+            _, result = self.run_bridge(
+                "recover", "--thread", tid, "--tag", "target", "--queue-id", "receipt", "--wait", "1"
+            )
+        self.assertEqual(result["status"], "pending_or_unknown")
+        self.assertFalse(result["queue_entry_found"])
+        watch.assert_not_called()
+
+    @unittest.skipUnless(_WATCH_SUPPORTED, "native file events unavailable")
+    def test_recover_timeout_allows_checking_same_tag_again_without_resending(self) -> None:
+        tid = "01a20000-0000-7000-8000-000000000187"
+        rollout = self.write_rollout(tid, _event("task_started", turn_id="t"), _message("user", "[codex-bridge-turn:pi.abc]\nhi"))
+        args = ("recover", "--thread", tid, "--tag", "pi.abc")
+        with mock.patch.object(cb, "_run_queue") as queue:
+            rc, result = self.run_bridge(*args, "--wait", "0.1")
+            self.assertEqual((rc, result["status"], result["target_seen"]), (1, "timeout", True))
+            _append(rollout, _event("task_complete", turn_id="t", last_agent_message="done"))
+            rc, result = self.run_bridge(*args)
+            self.assertEqual((rc, result["status"], result["reply"]), (0, "completed", "done"))
+            queue.assert_not_called()
+
     def test_status_unfiltered_reports_latest_turn_and_queue_id_only_checks_queue(self) -> None:
         tid = "01a20000-0000-7000-8000-000000000081"
         rollout = self.write_rollout(
@@ -2481,6 +2925,56 @@ class CodexBridgeRegressionTests(unittest.TestCase):
         self.assertFalse(res_d["enqueued"])
         run_queue_d.assert_not_called()
 
+    def test_history_and_list_require_unique_project_root_or_assignment(self) -> None:
+        tid = "01a20000-0000-7000-8000-000000000085"
+        self.write_rollout(tid, _message("user", "question"))
+        (self.codex_home / "session_index.jsonl").write_bytes(_jsonl({"id": tid, "thread_name": "local"}))
+        projects = {key: {"name": key, "rootPaths": [str(self.root)]} for key in ("p1", "p2")}
+        for assignments, expected in (({}, None), ({tid: {"projectId": "p1"}}, "p1")):
+            (self.codex_home / ".codex-global-state.json").write_text(json.dumps({
+                "local-projects": projects, "thread-project-assignments": assignments,
+            }), encoding="utf-8")
+            _, listing = self.run_bridge("list")
+            with mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
+                 mock.patch.object(cb, "_call_app_server_readonly") as rpc:
+                _, history = self.run_bridge("history", "--thread", tid)
+            rpc.assert_not_called()
+            self.assertEqual(listing["threads"][0]["project_name"], expected)
+            self.assertEqual(history["project_name"], expected)
+            self.assertEqual(history["project_membership"], "project" if expected else "unknown")
+
+    def test_history_falls_back_to_read_when_pagination_is_unavailable(self) -> None:
+        tid = "01a20000-0000-7000-8000-000000000088"
+        turns = [{"id": "t1", "items": [{"type": "userMessage", "text": "question"}]}]
+        with mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
+             mock.patch.object(cb, "_call_app_server_readonly", side_effect=[
+                 {"thread/read": {"thread": {"id": tid}}, "thread/turns/list": None},
+                 {"thread/read": {"thread": {"id": tid, "turns": turns}}},
+             ]) as rpc:
+            _, history = self.run_bridge("history", "--thread", tid)
+        self.assertTrue(dict(rpc.call_args.args[2])["thread/read"]["includeTurns"])
+        self.assertEqual(history["messages"][0]["text"], "question")
+        self.assertIsNone(history["cursor"])
+
+    def test_history_stops_at_partial_record_before_next_shard(self) -> None:
+        tid = "01a20000-0000-7000-8000-000000000195"
+        first = self.write_rollout(tid, _message("user", "seen"))
+        offset = first.stat().st_size
+        line = _jsonl(_message("user", "old shard"))
+        with first.open("ab") as stream:
+            stream.write(line[:-8])
+        second = first.with_name(first.name.replace("T11-00", "T12-00"))
+        second.write_bytes(_jsonl({"type": "session_meta", "payload": {"id": tid}}, _message("user", "new shard")))
+
+        _, history = self.run_bridge("history", "--thread", tid, "--rollout-only")
+        self.assertFalse(history["complete"])
+        self.assertEqual(history["cursor"], cb._make_rollout_cursor(first, offset))
+        self.assertEqual([m["text"] for m in history["messages"]], ["seen"])
+        with first.open("ab") as stream:
+            stream.write(line[-8:])
+        _, synced = self.run_bridge("sync", "--thread", tid, "--cursor", json.dumps(history["cursor"]))
+        self.assertEqual([m["text"] for m in synced["messages"]], ["old shard", "new shard"])
+
     def test_history_cursor_matches_consumed_snapshot_and_handles_descending_rpc_pages(self) -> None:
         # 1. Local snapshot + commentary-heavy stale RPC: local messages and exact consumed cursor must win.
         tid = "01a20000-0000-7000-8000-000000000086"
@@ -2514,9 +3008,10 @@ class CodexBridgeRegressionTests(unittest.TestCase):
             "thread/turns/list": None,
         }
         with mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
-             mock.patch.object(cb, "_call_app_server_readonly", return_value=stale_rpc), \
+             mock.patch.object(cb, "_call_app_server_readonly", return_value=stale_rpc) as rpc, \
              mock.patch.object(cb, "_sync_single_file", side_effect=sync_and_append_after):
             rc_h, hist = self.run_bridge("history", "--thread", tid, "--turns", "5")
+        self.assertEqual(rpc.call_args.args[2], [("thread/read", {"threadId": tid, "includeTurns": False})])
         self.assertEqual(rc_h, 0)
         self.assertEqual(hist["source_backend"], "rollout_files")
         self.assertEqual(hist["title"], "RPC标题")
@@ -2564,8 +3059,15 @@ class CodexBridgeRegressionTests(unittest.TestCase):
             }
 
         with mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
-             mock.patch.object(cb, "_call_app_server_readonly", side_effect=fake_paged_turns):
+             mock.patch.object(cb, "_call_app_server_readonly", side_effect=fake_paged_turns) as rpc:
             rc_r, hist_r = self.run_bridge("history", "--thread", tid_rpc, "--turns", "1")
+            rpc.assert_called_once()
+            self.assertFalse(dict(rpc.call_args.args[2])["thread/read"]["includeTurns"])
+            self.assertFalse(hist_r["complete"])
+            _, older = self.run_bridge("history", "--thread", tid_rpc, "--turns", "3")
+            self.assertEqual(rpc.call_count, 3)
+            self.assertTrue(older["complete"])
+            self.assertEqual([m["text"] for m in older["messages"]], ["q7", "a7", "q8", "a8", "q9", "a9"])
         self.assertEqual(rc_r, 0)
         self.assertEqual(hist_r["source_backend"], "app-server")
         self.assertIsNone(hist_r["cursor"])
@@ -2727,6 +3229,182 @@ class CodexBridgeRegressionTests(unittest.TestCase):
             self.assertIn("app_server_stdio", doc["missing_capabilities"])
             self.assertIsNotNone(doc["warning"])
 
+    def test_recent_separates_creator_from_participants_and_pending_uses_exact_turn(self) -> None:
+        tid = "01a20000-0000-7000-8000-0000000000b1"
+        first = self.write_rollout(
+            tid, _event("task_started", turn_id="a"),
+            _message("user", "[codex-bridge-turn:cc.one]\nprivate first message"),
+            _event("task_complete", turn_id="a", last_agent_message="original answer"),
+            _event("task_started", turn_id="b"),
+            _message("user", "[codex-bridge-turn:pi.two]\nprivate follow up"),
+        )
+        second = first.with_name(first.name.replace("T11-00", "T12-00"))
+        second.write_bytes(_jsonl(
+            {"type": "session_meta", "payload": {"id": tid, "cwd": str(self.root)}},
+            _event("task_complete", turn_id="b", last_agent_message="second answer"),
+            _event("task_started", turn_id="c"),
+            _event("user_message", message="[codex-bridge-turn:ag.three]\nprivate third message"),
+            _event("task_complete", turn_id="a", last_agent_message="unrelated"),
+        ))
+        index = self.codex_home / "session_index.jsonl"
+        index.write_bytes(_jsonl({"id": tid, "thread_name": "用户手动改过的标题"}))
+        before = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+        for agent, tag, status in [
+            ("claude-code", "cc.one", "completed"), ("pi", "pi.two", "completed"),
+            ("antigravity", "ag.three", "in_progress"),
+        ]:
+            rc, result = self.run_bridge("recent", "--cwd", str(self.root), "--agent", agent)
+            self.assertEqual(rc, 0)
+            thread, = result["threads"]
+            self.assertEqual(thread["creator"], "claude-code")
+            self.assertEqual(thread["last_participant"], "antigravity")
+            self.assertEqual(thread["title"], "用户手动改过的标题")
+            self.assertEqual((thread["last_task"]["tag"], thread["last_task"]["status"]), (tag, status))
+            self.assertNotIn("private", json.dumps(result))
+        _, wrong = self.run_bridge("recent", "--cwd", str(self.root / "another"), "--agent", "pi")
+        self.assertFalse(wrong["threads"])
+        _, pending = self.run_bridge("pending", "--no-queue")
+        self.assertEqual([t["tag"] for t in pending["tasks"]], ["ag.three"])
+        self.assertEqual(self.run_bridge("pending", "--no-queue", "--agent", "pi")[1]["tasks"], [])
+        rc, old = self.run_bridge("recover", "--thread", tid, "--tag", "pi.two")
+        self.assertEqual((rc, old["reply"]), (0, "second answer"))
+        self.assertEqual(before, {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
+
+    def test_discovery_handles_old_tags_renames_pagination_and_partial_history(self) -> None:
+        one = "01a20000-0000-7000-8000-0000000000b2"
+        two = "01a20000-0000-7000-8000-0000000000b3"
+        path = self.write_rollout(
+            one, _event("task_started", turn_id="first"), _message("user", "[codex-bridge-turn:cc.older]\ntext"),
+            _event("turn_failed", turn_id="first"), _message("assistant", "x" * 1024),
+            _event("task_started", turn_id="next"), _message("user", "[codex-bridge-turn:legacy]\nlegacy text"),
+            _event("turn_aborted", turn_id="next"),
+        )
+        self.write_rollout(two, _message("user", "A human mentions [codex-bridge-turn:pi.bad]"))
+        (self.codex_home / "session_index.jsonl").write_bytes(_jsonl(
+            {"id": one, "thread_name": "renamed", "updated_at": "2090-01-02T12:00:00Z"},
+            {"id": two, "thread_name": "[Pi] old conversation", "updated_at": "2090-01-01T12:00:00Z"},
+        ))
+        with mock.patch.object(cb, "_DISCOVERY_TAIL_BYTES", 480):
+            _, short = self.run_bridge("recent", "--agent", "cc", "--limit", "1")
+            self.assertTrue(short["has_more"])
+            self.assertEqual(short["next_skip"], 1)
+            self.assertFalse(short["threads"])
+            self.assertIn("tail_only", short["incomplete"][0]["issues"])
+            _, full = self.run_bridge("recent", "--agent", "cc", "--limit", "1", "--deep")
+            self.assertEqual(full["threads"][0]["last_task"]["status"], "failed")
+        _, other = self.run_bridge("recent", "--agent", "pi", "--skip", "1")
+        self.assertEqual(other["threads"][0]["creator_source"], "title")
+        self.assertIsNone(other["threads"][0]["last_task"])
+        self.assertEqual(self.run_bridge("pending", "--no-queue")[1]["tasks"], [])
+        with path.open("ab") as f:
+            f.write(_jsonl(_event("task_started", turn_id="partial"),
+                           _message("user", "[codex-bridge-turn:pi.partial]\ntext"))[:-1])
+        _, pending = self.run_bridge("pending", "--no-queue")
+        self.assertEqual(pending["tasks"], [])
+        self.assertIn("partial_line", pending["incomplete"][0]["issues"])
+
+    def test_recent_finds_the_matching_task_instead_of_the_latest_or_init(self) -> None:
+        tid = "01a20000-0000-7000-8000-0000000000b6"
+        rollout = self.write_rollout(tid,
+            _event("task_started", turn_id="init"),
+            _message("user", "[codex-bridge-turn:cc.start]\n" + cb._INIT_ONLY_PROMPT),
+            _event("task_complete", turn_id="init", last_agent_message="OK"),
+        )
+        _, result = self.run_bridge("recent", "--agent", "cc")
+        self.assertEqual(result["threads"][0]["creator"], "claude-code")
+        self.assertIsNone(result["threads"][0]["last_task"])
+        for topic in ("migration", "README"):
+            _append(rollout, _event("task_started", turn_id=topic),
+                    _message("user", f"[codex-bridge-turn:cc.{topic}]\nReview {topic}"),
+                    _event("task_complete", turn_id=topic))
+        for topic in ("migration", "README"):
+            _, result = self.run_bridge("recent", "--search", topic.lower(), "--agent", "cc", "--deep")
+            thread, = result["threads"]
+            self.assertEqual(thread["last_task"]["tag"], f"cc.{topic}")
+            self.assertEqual(len(thread["matching_tasks"]), 1)
+        _, both = self.run_bridge("recent", "--search", "review")
+        self.assertEqual(len(both["threads"][0]["matching_tasks"]), 2)
+
+    def test_recover_rejects_reused_tags_even_when_the_first_turn_completed(self) -> None:
+        tid = "01a20000-0000-7000-8000-0000000000b7"
+        rollout = self.write_rollout(tid)
+        for turn in ("one", "two"):
+            _append(rollout, _event("task_started", turn_id=turn),
+                    _message("user", "[codex-bridge-turn:cc.duplicate]\nrequest"),
+                    _event("task_complete", turn_id=turn, last_agent_message=turn))
+        with mock.patch.object(cb, "_run_watch", side_effect=AssertionError("cannot guess")):
+            rc, result = self.run_bridge("recover", "--thread", tid, "--tag", "cc.duplicate", "--wait", "1")
+        self.assertEqual((rc, result["status"]), (2, "ambiguous"))
+        self.assertNotIn("reply", result)
+
+    def test_turn_scan_keeps_exact_settings_and_pending_reuses_its_own_scan(self) -> None:
+        tid = "01a20000-0000-7000-8000-000000000194"
+        init = "[codex-bridge-turn:cc.init]\n" + cb._INIT_ONLY_PROMPT
+        self.write_rollout(
+            tid, _event("task_started", turn_id="init"), _event("user_message", message=init),
+            *(_event("task_complete", turn_id=str(i)) for i in range(100)),
+            _event("task_started", turn_id="a"),
+            {"type": "turn_context", "payload": {"turn_id": "a", "model": "actual", "effort": "max"}},
+            _event("task_complete", turn_id="a", duration_ms=42),
+            _event("task_started", turn_id="b"),
+            {"type": "turn_context", "payload": {"turn_id": "b", "model": "later", "sandbox": "read-only"}},
+            _event("turn_aborted", turn_id="b"),
+        )
+        with mock.patch.object(cb.IncrementalParser, "consume_available", side_effect=AssertionError("reread")):
+            info = cb._inspect_last_turn_state(self.sessions, tid, details_for_turn="a")
+        self.assertEqual(info["turn_details"], {"effective_model": "actual", "effective_reasoning_effort": "max",
+                                                "duration_ms": 42})
+        entries = [{"id": "1", "input": init.replace("cc.init", "cc.handshake")},
+                   {"id": "2", "input": "[codex-bridge-turn:cc.real]\nwork"}]
+        with mock.patch.object(cb, "_queue_snapshots", return_value={tid: ("checked", entries)}), \
+             mock.patch.object(cb, "_inspect_last_turn_state", side_effect=AssertionError("second scan")):
+            _, result = self.run_bridge("pending")
+        task, = result["tasks"]
+        self.assertEqual((task["tag"], task["last_turn_status"], task["queue_likely_paused"]),
+                         ("cc.real", "interrupted", True))
+
+    def test_pending_batches_queue_reads_filters_sources_and_omits_message_contents(self) -> None:
+        tids = ["01a20000-0000-7000-8000-0000000000b4", "01a20000-0000-7000-8000-0000000000b5"]
+        for tid in tids:
+            self.write_rollout(tid)
+
+        def read(exe, home, calls, *, timeout_sec, experimental_api, result_keys=None):
+            self.assertTrue(experimental_api)
+            self.assertTrue(all(method == "thread/queue/list" for method, _ in calls))
+            if result_keys is not None:
+                self.assertCountEqual(result_keys, tids)
+                self.assertEqual([params["threadId"] for _, params in calls], result_keys)
+                return {tids[0]: {"data": [], "nextCursor": "p2"}, tids[1]: None}
+            self.assertEqual(calls[0][1], {"threadId": tids[0], "cursor": "p2"})
+            return {"thread/queue/list": {"data": [
+                {"id": "q1", "input": [{"type": "text", "text": "[codex-bridge-turn:cc.run]\nSECRET"}]},
+                {"id": "q2", "input": "a quote\n[codex-bridge-turn:cc.wrong]"},
+                {"id": "q3", "input": "[codex-bridge-turn:pi.ignore]\ntext"},
+            ]}}
+
+        with mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
+             mock.patch.object(cb, "_call_app_server_readonly", side_effect=read) as rpc, \
+             mock.patch.object(cb, "_run_queue", side_effect=AssertionError("must never send")):
+            rc, result = self.run_bridge("pending", "--agent", "claude-code")
+        self.assertEqual(rc, 0)
+        self.assertEqual(rpc.call_count, 2)
+        self.assertEqual(result["queue_checks"][tids[1]], "unsupported")
+        task, = result["tasks"]
+        self.assertEqual((task["tag"], task["queue_id"], task["status"]), ("cc.run", "q1", "queued"))
+        self.assertIsNone(task["last_turn_status"])
+        self.assertIsNone(task["queue_likely_paused"])
+        self.assertNotIn("SECRET", json.dumps(result))
+
+    def test_queue_probe_requires_exact_first_line_and_matching_receipt(self) -> None:
+        entries = [{"id": "q1", "text": "[codex-bridge-turn:ag.123]\nhello"},
+                   {"id": "q2", "text": "quote\n[codex-bridge-turn:cc.123]"},
+                   {"id": "q3", "text": "[codex-bridge-turn:cc.123]\nhello"}]
+        with mock.patch.object(cb, "_call_app_server_readonly", return_value={"thread/queue/list": {"data": entries}}):
+            for receipt, match in [("q1", False), ("q2", False), ("q3", True)]:
+                _, found = cb._probe_queue_list(self.root / "codex", self.codex_home, "thread",
+                                               queue_id=receipt, tag="cc.123")
+                self.assertEqual(found is not None, match)
+
     def test_history_reads_multi_shard_turns_and_list_search_filters_and_paginates(self) -> None:
         tid = "01a20000-0000-7000-8000-000000000078"
         other = "01a20000-0000-7000-8000-000000000079"
@@ -2769,6 +3447,47 @@ class CodexBridgeRegressionTests(unittest.TestCase):
         self.assertFalse(page2["has_more"])
         self.assertEqual(len(page2["threads"]), 1)
         self.assertNotEqual(page1["threads"][0]["thread_id"], page2["threads"][0]["thread_id"])
+
+    def test_new_cursor_uses_verified_hint_and_replays_when_end_is_unconfirmed(self) -> None:
+        tid = "01a20000-0000-7000-8000-000000000094"
+        hint = self.root / "hint.jsonl"
+        hint.write_bytes(_jsonl({"type": "session_meta", "payload": {"id": tid}},
+                                _event("task_complete", turn_id="first")))
+        first_end = hint.stat().st_size
+        _append(hint, _message("user", "late edit"))
+        for turn_id, offset in [("first", first_end), ("unconfirmed", 0), (None, 0)]:
+            with self.subTest(turn_id=turn_id):
+                details = cb._new_thread_details(self.sessions, self.codex_home, tid, turn_id, str(hint))
+                self.assertEqual(details["cursor"], cb._make_rollout_cursor(hint, offset))
+
+    def test_resolve_effort_preserves_thread_model_and_checks_project_provider(self) -> None:
+        tid = "01a20000-0000-7000-8000-000000000095"
+        thread = {"id": tid, "cwd": str(self.root), "modelProvider": "local", "reasoningEffort": "low"}
+        levels = [{"reasoningEffort": "max"}]
+        replies = {
+            "thread/read": {"thread": thread},
+            "config/read": {"config": {"model": "default", "model_provider": "local"}},
+            "model/list": {"data": [
+                {"model": "default", "supportedReasoningEfforts": levels},
+                {"model": "original", "supportedReasoningEfforts": levels},
+                {"model": "unverified"},
+            ]},
+        }
+        with mock.patch.object(cb, "find_codex_exe", return_value=self.root / "codex"), \
+             mock.patch.object(cb, "_call_app_server_readonly", return_value=replies) as read:
+            for current, provider in [("original", "local"), ("default", "local"), ("hidden", "local"),
+                                      ("unverified", "local"), (None, "local"), ("original", "other")]:
+                with self.subTest(current=current, provider=provider):
+                    thread.update(model=current, modelProvider=provider)
+                    rc, res = self.run_bridge("resolve-model", "--thread", tid, "--model", "Codex", "--effort", "max")
+                    self.assertEqual(read.call_args.kwargs["cwd"], self.root)
+                    self.assertEqual(dict(read.call_args.args[2])["config/read"]["cwd"], str(self.root))
+                    if current in ("original", "default") and provider == "local":
+                        self.assertEqual((rc, res["action"]), (0, "switch"))
+                        self.assertEqual(res["new_args"], ["--model", current, "--effort", "max"])
+                    else:
+                        self.assertEqual((rc, res["action"]), (2, "unknown"))
+                        self.assertNotIn("new_args", res)
 
     def test_resolve_model_matches_catalog_without_starting_or_resuming_threads(self) -> None:
         tid = "01A20000-0000-7000-8000-000000000090"
@@ -2890,7 +3609,9 @@ class CodexBridgeRegressionTests(unittest.TestCase):
                     }).encode("utf-8") + b"\n")
                 elif method == "turn/start":
                     seen_turn_params.append(msg.get("params") or {})
-                    self.out_queue.append(json.dumps({"id": req_id, "result": {"turn": {"id": "t-init"}}}).encode("utf-8") + b"\n")
+                    self.out_queue.append(_jsonl({"id": req_id, "result": {"turn": {
+                        "id": "t-init", "model": "gpt-6.2-astra", "reasoningEffort": "max",
+                    }}}))
                     self.out_queue.append(json.dumps({
                         "method": "turn/completed",
                         "params": {
@@ -3103,6 +3824,7 @@ class CodexBridgeRegressionTests(unittest.TestCase):
         self.assertEqual(res_blk["last_turn_status"], "interrupted")
         self.assertTrue(res_blk["queue_likely_paused"])
         self.assertFalse(res_blk["enqueued"])
+        self.assertIsNone(res_blk["resume_state"])
         run_queue_blocked.assert_not_called()
 
         # 3. send --allow-interrupted permits enqueue and annotates timeout with interrupted diagnosis

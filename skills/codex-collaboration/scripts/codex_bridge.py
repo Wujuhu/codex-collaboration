@@ -8,7 +8,10 @@ Subcommands:
   new           Start a new local Codex thread (under a project or as a projectless Recent chat).
   rename        Rename a local Codex thread via official `thread/name/set` without acquiring its writer lock.
   status        Diagnose a single delivery/turn status without mutating Codex state or taking a writer lock.
+  recover       Check one tagged delivery after a restart, optionally resume waiting without resending.
   history       Read recent turns and metadata for an existing thread by ID (with multi-shard fallback).
+  recent        Find threads a host created or participated in using existing Codex records.
+  pending       Find tagged requests without an observed completion, including visible queued requests.
   list          List recent local Codex threads (filtering out internal subagents by default).
   find          Locate local rollout history and return a complete-line cursor for plain JSONL.
   sync          Incrementally read newly appended user/assistant messages with exact byte-cursor commits.
@@ -289,6 +292,31 @@ def _is_subagent_source(source: object) -> bool:
     return isinstance(source, dict) and "subagent" in source
 
 
+AGENT_PREFIXES = {
+    "antigravity": "AG", "claude-code": "CC", "pi": "Pi", "opencode": "OC", "codex": "Codex",
+}
+_AGENT_BY_CODE = {code.lower(): host for host, code in AGENT_PREFIXES.items()}
+_AGENT_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+
+
+def _normalize_agent(agent: str) -> str:
+    host = "-".join(agent.casefold().split())
+    if not _AGENT_ID.fullmatch(host):
+        raise ValueError("Use a 1-64 character agent ID with letters, digits, underscores or hyphens.")
+    return _AGENT_BY_CODE.get(host, host)
+
+
+def _agent_from_tag(tag: str | None) -> str | None:
+    """Only interpret reserved prefixes. Ordinary legacy tags have no known sender."""
+    if not tag or not _BRIDGE_TAG.fullmatch(tag):
+        return None
+    prefix, _, rest = tag.partition(".")
+    if prefix == "agent":
+        host, _, suffix = rest.partition(".")
+        return _normalize_agent(host) if suffix and _AGENT_ID.fullmatch(host) else None
+    return _AGENT_BY_CODE.get(prefix) if rest else None
+
+
 def _format_bridge_tag(tag: str) -> str:
     return f"{BRIDGE_TAG_PREFIX}{tag}{BRIDGE_TAG_SUFFIX}"
 
@@ -429,6 +457,15 @@ def _project_thread_state(state: dict) -> tuple[dict, set[str]]:
         assignments if isinstance(assignments, dict) else {},
         {tid for tid in projectless if isinstance(tid, str)} if isinstance(projectless, list) else set(),
     )
+
+
+def _project_names_by_root(projects: list[dict]) -> dict[str, str | None]:
+    """A shared root cannot identify a project without an explicit assignment."""
+    names: dict[str, str | None] = {}
+    for project in projects:
+        for root in {_norm_path(path) for path in project["root_paths"]}:
+            names[root] = project["name"] if root not in names else None
+    return names
 
 
 def _pick_projectless_cwd(codex_home: Path) -> Path:
@@ -817,6 +854,7 @@ def list_recent_threads(
     search: str | None = None,
     skip: int = 0,
     return_has_more: bool = False,
+    include_shards: bool = False,
 ):
     if limit <= 0 or not sessions_dir.exists():
         return ([], False) if return_has_more else []
@@ -830,18 +868,15 @@ def list_recent_threads(
     plain_names = {p for p in files if p.name.endswith(".jsonl")}
     index = _read_session_index(codex_home)
     state_data, state_status, _ = load_global_state(codex_home)
-    projects: list[dict] = []
     project_by_id: dict[str, str] = {}
-    root_to_project: dict[str, str] = {}
+    root_to_project: dict[str, str | None] = {}
     thread_assignments: dict = {}
     projectless_ids: set[str] = set()
 
     if state_status == "ok" and state_data is not None:
         projects, _ = parse_codex_projects_from_state(state_data)
-        for proj in projects:
-            project_by_id[proj["id"]] = proj["name"]
-            for rp in proj.get("root_paths") or []:
-                root_to_project[_norm_path(rp)] = proj["name"]
+        project_by_id = {p["id"]: p["name"] for p in projects}
+        root_to_project = _project_names_by_root(projects)
         thread_assignments, projectless_ids = _project_thread_state(state_data)
 
     norm_filter = _norm_path(cwd_filter) if cwd_filter else None
@@ -926,9 +961,12 @@ def list_recent_threads(
         ))
     ranked.sort(key=lambda row: row[0], reverse=True)
     plain_shards_by_thread: dict[str, list[Path]] = {}
+    compressed_threads: set[str] = set()
     for _, item in ranked:
         if not item["compressed"]:
             plain_shards_by_thread.setdefault(item["thread_id"].casefold(), []).append(Path(item["rollout_path"]))
+        elif include_shards:
+            compressed_threads.add(item["thread_id"].casefold())
     for shard_list in plain_shards_by_thread.values():
         shard_list.sort(key=_rollout_selection_key)
 
@@ -958,6 +996,9 @@ def list_recent_threads(
                 if not first_msg or search_needle not in first_msg.casefold():
                     continue
                 item["preview"] = first_msg[:160]
+        if include_shards:
+            item["_shards"] = plain_shards_by_thread.get(key, [])
+            item["_has_compressed"] = key in compressed_threads
         matched.append(item)
         if len(matched) > skip + limit:
             break
@@ -996,7 +1037,7 @@ def _is_system_wrapper_user_text(text: str) -> bool:
 
 
 def _strip_bridge_tag(text: str) -> tuple[str, str | None]:
-    """Recognize only the exact first-line marker emitted by queue."""
+    """Recognize only the exact first-line marker emitted by the bridge."""
     first, separator, body = text.partition("\n")
     first = first.removesuffix("\r")
     if first.startswith(BRIDGE_TAG_PREFIX) and first.endswith(BRIDGE_TAG_SUFFIX):
@@ -1004,6 +1045,75 @@ def _strip_bridge_tag(text: str) -> tuple[str, str | None]:
         if _BRIDGE_TAG.fullmatch(tag):
             return body if separator else "", tag
     return text, None
+
+
+def _tagged_message(message: str, agent: str | None, tag: str | None) -> tuple[str, str | None]:
+    """Use one identical correlation ID on the wire and in the watcher."""
+    body, embedded = _strip_bridge_tag(message)
+    if agent is None:
+        if tag and tag != embedded:
+            message = f"{_format_bridge_tag(tag)}\n{message}"
+        return message, tag
+
+    host = _normalize_agent(agent)
+    prefix = AGENT_PREFIXES.get(host, f"agent.{host}").lower()
+
+    def qualify(value: str) -> str:
+        owner = _agent_from_tag(value)
+        if owner and owner != host:
+            raise ValueError(f"Tag belongs to {owner}, not the selected agent {host}.")
+        qualified = value if owner else f"{prefix}.{value}"
+        if not _BRIDGE_TAG.fullmatch(qualified):
+            raise ValueError("Tag exceeds 128 characters including its agent prefix.")
+        return qualified
+
+    tag = qualify(tag or embedded or uuid.uuid4().hex)
+    if embedded and qualify(embedded) != tag:
+        raise ValueError("The message already contains a different correlation tag.")
+    return f"{_format_bridge_tag(tag)}\n{body}", tag
+
+
+_TURN_STARTS = ("task_started", "turn_started", "turn/started")
+_TURN_ENDS = ("task_complete", "turn_complete", "turn/completed", "turn_aborted", "turn_failed")
+
+
+def _event_turn_id(payload: dict) -> str | None:
+    turn = payload.get("turn")
+    value = payload.get("turn_id") or payload.get("turnId") or (turn.get("id") if isinstance(turn, dict) else None)
+    return value if isinstance(value, str) and value else None
+
+
+def _event_user_text(event_type: str, payload: dict) -> str | None:
+    kind = payload.get("type")
+    if event_type == "response_item" and kind == "message" and payload.get("role") == "user":
+        return extract_message_text(payload)
+    if event_type == "event_msg" and kind == "user_message" and isinstance(payload.get("message"), str):
+        return payload["message"]
+    if event_type == "event_msg" and kind == "item_completed":
+        item = payload.get("item")
+        if isinstance(item, dict) and item.get("type") in ("UserMessage", "userMessage", "user_message"):
+            return extract_message_text(item) or (item.get("text") if isinstance(item.get("text"), str) else None)
+    return None
+
+
+def _turn_fields(data: dict) -> dict:
+    """Only observed settings belong in the footer. Both RPC and local rollouts can supply them."""
+    sandbox = data.get("sandbox") or data.get("sandboxPolicy") or data.get("sandbox_policy")
+    if isinstance(sandbox, dict):
+        sandbox = sandbox.get("type")
+    if isinstance(sandbox, str):
+        sandbox = re.sub(r"([a-z])([A-Z])", r"\1-\2", sandbox).lower().replace("_", "-")
+    fields = {
+        "effective_model": data.get("model"),
+        "effective_reasoning_effort": data.get("reasoningEffort") or data.get("reasoning_effort") or data.get("effort"),
+        "effective_sandbox": sandbox,
+        "effective_approval_policy": data.get("approvalPolicy") or data.get("approval_policy"),
+    }
+    observed = {key: value for key, value in fields.items() if isinstance(value, str) and value}
+    duration = data.get("duration_ms", data.get("durationMs"))
+    if type(duration) in (float, int) and duration >= 0:
+        observed["duration_ms"] = duration
+    return observed
 
 
 class IncrementalParser:
@@ -1028,6 +1138,14 @@ class IncrementalParser:
         self.correlation_id = correlation_id
         self.active_turn_id: str | None = state.get("active_turn_id")
         self.target_turn_id: str | None = state.get("target_turn_id")
+        self.target_queue_id: str | None = state.get("target_queue_id")
+        self.context_turn_id: str | None = state.get("context_turn_id")
+        saved_fields = state.get("turn_fields")
+        self.turn_fields = {
+            k: v for k, v in saved_fields.items() if k in (
+                "effective_model", "effective_reasoning_effort", "effective_sandbox", "effective_approval_policy"
+            ) and isinstance(v, str)
+        } if isinstance(saved_fields, dict) else {}
         self.last_final_answer: str | None = state.get("last_final_answer")
         self.skipped_unrelated_turns = state.get("skipped_unrelated_turns", 0)
         self.diagnostics: list[str] = list(state.get("diagnostics", []))
@@ -1058,6 +1176,9 @@ class IncrementalParser:
             },
             "active_turn_id": self.active_turn_id,
             "target_turn_id": self.target_turn_id,
+            "target_queue_id": self.target_queue_id,
+            "context_turn_id": self.context_turn_id,
+            "turn_fields": self.turn_fields,
             "last_final_answer": self.last_final_answer,
             "skipped_unrelated_turns": self.skipped_unrelated_turns,
             "diagnostics": self.diagnostics,
@@ -1081,29 +1202,35 @@ class IncrementalParser:
         kind = payload.get("type")
         turn = payload.get("turn")
         turn = turn if isinstance(turn, dict) else {}
-        turn_id = payload.get("turn_id") or payload.get("turnId") or turn.get("id")
-        turn_id = turn_id if isinstance(turn_id, str) and turn_id else None
+        turn_id = _event_turn_id(payload)
 
-        if turn_id and event_type == "event_msg" and kind in ("task_started", "turn_started", "turn/started"):
+        if turn_id and event_type == "event_msg" and kind in _TURN_STARTS:
             self.active_turn_id = turn_id
-        elif turn_id and event_type == "turn_context" and self.active_turn_id is None:
-            self.active_turn_id = turn_id
+        elif turn_id and event_type == "turn_context":
+            if self.active_turn_id is None:
+                self.active_turn_id = turn_id
+            if self.target_turn_id is None or self.target_turn_id == turn_id:
+                self.context_turn_id = turn_id
+                self.turn_fields = _turn_fields(payload)
 
-        user_text = None
-        if event_type == "response_item" and kind == "message" and payload.get("role") == "user":
-            user_text = extract_message_text(payload)
-        elif event_type == "event_msg" and kind == "user_message" and isinstance(payload.get("message"), str):
-            user_text = payload["message"]
-        elif event_type == "event_msg" and kind == "item_completed":
-            item = payload.get("item")
-            if isinstance(item, dict) and item.get("type") in ("UserMessage", "userMessage", "user_message"):
-                user_text = extract_message_text(item)
-        if user_text and self.correlation_id and not self.target_seen:
+        user_text = _event_user_text(event_type, payload)
+        if user_text and self.correlation_id:
             _, tag = _strip_bridge_tag(user_text)
             if tag == self.correlation_id:
                 # Canonical user items carry the turn ID. Legacy text relies on an
                 # observed start/context. The tag alone does not establish a turn.
-                self.target_turn_id = turn_id or self.active_turn_id
+                candidate = turn_id or self.active_turn_id
+                if self.target_seen and candidate and candidate != self.target_turn_id:
+                    return {
+                        "status": "ambiguous", "thread_id": self.thread_id,
+                        "correlation_id": tag, "target_seen": True,
+                        "error": "Multiple turns share the same marker. Check the thread history.",
+                    }
+                if candidate:
+                    self.target_turn_id = candidate
+                    receipt = payload.get("queue_id") or payload.get("queueId")
+                    if isinstance(receipt, str) and receipt:
+                        self.target_queue_id = receipt
 
         if (
             event_type == "response_item"
@@ -1129,7 +1256,7 @@ class IncrementalParser:
                     self.diagnostics = [*self.diagnostics[-7:], diagnostic]
             return None
 
-        if kind not in ("task_complete", "turn_complete", "turn/completed", "turn_aborted", "turn_failed"):
+        if kind not in _TURN_ENDS:
             return None
         if self.active_turn_id == turn_id:
             self.active_turn_id = None
@@ -1151,13 +1278,16 @@ class IncrementalParser:
             "rollout_path": str(self.path),
             "event": kind,
             "turn_id": turn_id,
+            **({"queue_id": self.target_queue_id} if self.target_queue_id else {}),
             "correlation_id": self.correlation_id,
             "target_seen": self.target_seen,
             "skipped_unrelated_turns": self.skipped_unrelated_turns,
             "reply": payload.get("last_agent_message") or self.last_final_answer,
             "error": error or payload.get("message") or payload.get("reason"),
             "diagnostics": self.diagnostics,
-            "duration_ms": payload.get("duration_ms"),
+            **(self.turn_fields if turn_id and self.context_turn_id == turn_id else {}),
+            **(_turn_fields(payload) if turn_id else {}),
+            **(_turn_fields(turn) if turn_id and turn.get("id") == turn_id else {}),
             "timestamp": event.get("timestamp"),
             "end_offset": self.offset,
         }
@@ -1195,6 +1325,8 @@ class IncrementalParser:
                     self.source_truncated = True
                     self.switch_path(self.path)
                     self.active_turn_id = None
+                    self.context_turn_id = None
+                    self.turn_fields = {}
                     self.last_final_answer = None
                 source.seek(0)
                 first_line = source.readline()
@@ -1766,6 +1898,8 @@ def cmd_projects(args: argparse.Namespace) -> int:
                 "codex_home": str(codex_home),
                 "match_path": match_clean,
                 "matched_project": None,
+                "auto_select": False,
+                "match_count": 0,
                 "suggested_name": Path(match_clean).name if match_clean else None,
                 "projects": [],
             }
@@ -1773,7 +1907,6 @@ def cmd_projects(args: argparse.Namespace) -> int:
         return 2
 
     projects, labels = parse_codex_projects_from_state(state_data)
-    matched_project = None
     enriched: list[dict] = []
 
     for proj in projects:
@@ -1796,11 +1929,11 @@ def cmd_projects(args: argparse.Namespace) -> int:
             "root_paths": proj["root_paths"],
             "matched": is_match,
         }
-        if is_match and matched_project is None:
-            matched_project = entry
         enriched.append(entry)
 
-    suggested_name = Path(match_clean).name if (match_clean and matched_project is None) else None
+    matches = [entry for entry in enriched if entry["matched"]]
+    matched_project = matches[0] if len(matches) == 1 else None
+    suggested_name = Path(match_clean).name if match_clean and not matches else None
 
     _emit_json(
         {
@@ -1809,6 +1942,8 @@ def cmd_projects(args: argparse.Namespace) -> int:
             "codex_home": str(codex_home),
             "match_path": match_clean,
             "matched_project": matched_project,
+            "match_count": len(matches),
+            "auto_select": matched_project is not None,
             "suggested_name": suggested_name,
             "projects": enriched,
         }
@@ -2043,32 +2178,46 @@ def _decode_possible_bytes(data: str | bytes | None) -> str:
     return str(data)
 
 
-def _new_thread_details(sessions_dir: Path, codex_home: Path, thread_id: str | None) -> dict:
-    rollout = find_rollout_for_thread(sessions_dir, thread_id) if thread_id else None
+def _new_thread_details(
+    sessions_dir: Path, codex_home: Path, thread_id: str | None,
+    turn_id: str | None = None, rollout_hint: str | None = None,
+) -> dict:
     state, _, _ = load_global_state(codex_home) if thread_id else (None, None, None)
     membership, project_id = (
         _project_membership(thread_id, *_project_thread_state(state))
         if thread_id and state is not None else ("unknown", None)
     )
-    end_offset = 0
-    cursor = None
-    if rollout is not None and rollout.is_file():
-        try:
-            with rollout.open("rb") as src:
-                size = src.seek(0, os.SEEK_END)
-                end_offset = _record_boundary(src, size)
-                cursor = _source_cursor(src, rollout, end_offset)
-        except OSError:
-            end_offset = _complete_line_offset(rollout)
-            cursor = None
+    project_name = None
+    if project_id and state:
+        projects, _ = parse_codex_projects_from_state(state)
+        project_name = next((p["name"] for p in projects if p["id"] == project_id), None)
+    # Desktop may already have appended a follow-up while the server shut down.
+    # Without a confirmed first-turn boundary, replay from the earliest readable shard.
+    hint = Path(rollout_hint) if rollout_hint and Path(rollout_hint).is_absolute() else None
+    info = (
+        _inspect_last_turn_state(sessions_dir, thread_id, hint, details_for_turn=turn_id)
+        if thread_id and turn_id else {}
+    )
+    cursor = info.get("turn_cursor")
+    rollout = Path(cursor["path"]) if cursor else None
+    if thread_id and not cursor:
+        shards = _all_plain_rollouts_for_thread(sessions_dir, thread_id)
+        rollout = shards[0] if shards else find_rollout_for_thread(sessions_dir, thread_id)
+        if not rollout and hint and _validate_rollout_thread(hint, thread_id)[0]:
+            rollout = hint
+        if rollout:
+            cursor = _make_rollout_cursor(rollout, 0)
     return {
+        **info.get("turn_details", {}),
+        "queue_likely_paused": info.get("queue_likely_paused"),
         "thread_id": thread_id,
         "rollout_path": str(rollout) if rollout else None,
         "resumable": rollout is not None and rollout.is_file(),
-        "end_offset": end_offset,
+        "end_offset": cursor["offset"] if cursor else 0,
         "cursor": cursor,
         "project_membership": membership,
         "project_id": project_id,
+        "project_name": project_name,
     }
 
 
@@ -2120,6 +2269,26 @@ def _normalize_thread_title(raw: str) -> str:
     return cleaned
 
 
+def _new_thread_title(raw: str, agent: str | None, prefix: str | None, no_prefix: bool) -> str:
+    title = _normalize_thread_title(raw)
+    if no_prefix:
+        return title
+    host = _normalize_agent(agent) if agent is not None else None
+    if prefix is None:
+        label = AGENT_PREFIXES.get(host)
+        if not label:
+            return title
+    else:
+        label = prefix.strip()
+        if label.startswith("[") and label.endswith("]"):
+            label = label[1:-1].strip()
+        if not label or not label.isprintable() or "[" in label or "]" in label:
+            raise ValueError("Use a nonempty, single-line prefix like CC or [Claude].")
+    if title.casefold().startswith(f"[{label}]".casefold()):
+        return title
+    return _normalize_thread_title(f"[{label}] {title}")
+
+
 def _normalize_reasoning_effort(raw: str) -> str:
     cleaned = raw.strip()
     if not cleaned or not _REASONING_EFFORT_RE.fullmatch(cleaned):
@@ -2129,19 +2298,10 @@ def _normalize_reasoning_effort(raw: str) -> str:
     return cleaned
 
 
-def _thread_model_settings(result: dict) -> tuple[str | None, str | None]:
+def _thread_settings(result: dict) -> dict:
     """Codex versions may report settings on the response, the thread, or both."""
     thread = result.get("thread")
-    thread = thread if isinstance(thread, dict) else {}
-    model = result.get("model") or thread.get("model")
-    effort = (
-        result.get("reasoningEffort") or result.get("reasoning_effort")
-        or thread.get("reasoningEffort") or thread.get("reasoning_effort")
-    )
-    return (
-        model if isinstance(model, str) and model else None,
-        effort if isinstance(effort, str) and effort else None,
-    )
+    return {**(_turn_fields(thread) if isinstance(thread, dict) else {}), **_turn_fields(result)}
 
 
 def _run_new_via_app_server(
@@ -2283,8 +2443,7 @@ def _run_new_via_app_server(
     thread_id: str | None = None
     thread_source: str | None = None
     rollout_hint: str | None = None
-    effective_model: str | None = None
-    effective_reasoning_effort: str | None = None
+    observed = {}
     turn_id: str | None = None
     last_agent_message: str | None = None
     terminal: str | None = None
@@ -2365,6 +2524,7 @@ def _run_new_via_app_server(
             if status not in ("completed", "failed", "interrupted", "aborted"):
                 raise ValueError(f"Unexpected terminal App Server status: {status!r}")
             terminal = status
+            observed.update(_turn_fields(turn))
             items = turn.get("items")
             if isinstance(items, list):
                 for item in reversed(items):
@@ -2409,7 +2569,7 @@ def _run_new_via_app_server(
             _accept_notification(msg, until)
 
     def _remember_thread(result: dict) -> None:
-        nonlocal thread_id, thread_source, rollout_hint, effective_model, effective_reasoning_effort
+        nonlocal thread_id, thread_source, rollout_hint
         thread = result.get("thread")
         tid = thread.get("id") if isinstance(thread, dict) else None
         if not isinstance(tid, str) or not _THREAD_UUID.fullmatch(tid):
@@ -2419,7 +2579,6 @@ def _run_new_via_app_server(
         hint = thread.get("path")
         thread_source = source if isinstance(source, str) and source else None
         rollout_hint = hint if isinstance(hint, str) and hint else None
-        effective_model, effective_reasoning_effort = _thread_model_settings(result)
 
     def _recover_thread_reply() -> None:
         # A response already queued at the deadline or while the child exits still identifies
@@ -2454,30 +2613,35 @@ def _run_new_via_app_server(
         if model:
             start_params["model"] = model
         thread_create_requested = True
-        _remember_thread(_request(2, "thread/start", start_params, deadline))
-        if model and effective_model and effective_model.casefold() != model.casefold():
-            raise ValueError(f"Codex selected {effective_model} instead of {model}. No prompt was sent.")
+        result = _request(2, "thread/start", start_params, deadline)
+        _remember_thread(result)
+        # Thread defaults can reject an incompatible request, but do not describe the turn.
+        thread_model = _thread_settings(result).get("effective_model")
+        if model and thread_model and thread_model.casefold() != model.casefold():
+            raise ValueError(f"Codex selected {thread_model} instead of {model}. No prompt was sent.")
         turn_params: dict = {
             "threadId": thread_id,
             "input": [{"type": "text", "text": prompt}],
         }
         if effort:
             turn_params["effort"] = effort
+        turn_started = time.monotonic()
         result = _request(3, "turn/start", turn_params, deadline)
         turn = result.get("turn")
         turn_id = turn.get("id") if isinstance(turn, dict) else None
         if not isinstance(turn_id, str) or not turn_id:
             raise ValueError("turn/start returned no valid turn ID")
+        observed.update(_turn_fields(turn))
         for msg in early_notifications:
             _record_notification(msg)
         early_notifications.clear()
         while terminal is None:
             _accept_notification(_receive(deadline), deadline)
+        if "duration_ms" not in observed:
+            observed["elapsed_ms"] = round((time.monotonic() - turn_started) * 1000)
         if title and thread_id and terminal == "completed":
-            name_until = (
-                None if deadline is None
-                else max(min(deadline, time.monotonic() + 3.0), time.monotonic() + 2.0)
-            )
+            now = time.monotonic()
+            name_until = now + 5.0 if deadline is None else max(min(deadline, now + 3.0), now + 2.0)
             _try_apply_title(name_until)
     except TimeoutError:
         timed_out = True
@@ -2553,33 +2717,11 @@ def _run_new_via_app_server(
     process_exited = proc.poll() is not None
     lock_present = _writer_lock_file_present(codex_home, thread_id) if thread_id else None
     lock_released = True if process_exited and lock_present is False else None
-    details = _new_thread_details(sessions_dir, codex_home, thread_id)
-    if thread_id and not details["rollout_path"] and rollout_hint:
-        hint = Path(rollout_hint)
-        if hint.is_absolute() and _validate_rollout_thread(hint, thread_id)[0]:
-            details["rollout_path"] = str(hint)
-            details["resumable"] = True
-            try:
-                with hint.open("rb") as src:
-                    size = src.seek(0, os.SEEK_END)
-                    details["end_offset"] = _record_boundary(src, size)
-                    details["cursor"] = _source_cursor(src, hint, details["end_offset"])
-            except OSError:
-                details["end_offset"] = _complete_line_offset(hint)
-
-    last_turn_info = (
-        _inspect_last_turn_state(
-            sessions_dir,
-            thread_id,
-            Path(details["rollout_path"]) if details.get("rollout_path") else None,
-        )
-        if thread_id
-        else {"last_turn_id": None, "last_turn_status": None, "queue_likely_paused": False}
-    )
+    details = _new_thread_details(sessions_dir, codex_home, thread_id, turn_id, rollout_hint)
     queue_likely_paused = bool(
         terminal in ("interrupted", "aborted")
         or interrupt_status in ("requested", "timeout", "unconfirmed")
-        or last_turn_info["queue_likely_paused"]
+        or details["queue_likely_paused"]
     )
 
     warnings = []
@@ -2591,7 +2733,7 @@ def _run_new_via_app_server(
         warnings.append(f"App Server unsubscribe status: {unsubscribe_status}.")
     if queue_likely_paused:
         warnings.append(
-            "First turn ended as interrupted/aborted; Codex Desktop pauses queued follow-ups on interrupted threads until the user clicks Continue in Codex App (or start a fresh thread)."
+            "The previous turn was interrupted. The queue may be paused. Check Codex App for a Continue option."
         )
     if title and title_applied is False:
         warnings.append(f"Thread title could not be applied: {title_error or 'unknown error'}.")
@@ -2631,8 +2773,8 @@ def _run_new_via_app_server(
         "_fallback_eligible": fallback_eligible and process_exited,
         "turn_completed": terminal == "completed",
         "turn_status": terminal,
-        "effective_model": effective_model,
-        "effective_reasoning_effort": effective_reasoning_effort,
+        "turn_id": turn_id,
+        **observed,
         "queue_likely_paused": queue_likely_paused,
         "title": title,
         "title_applied": title_applied,
@@ -2666,7 +2808,7 @@ def cmd_new(args: argparse.Namespace) -> int:
     title: str | None = None
     if getattr(args, "title", None) is not None:
         try:
-            title = _normalize_thread_title(args.title)
+            title = _new_thread_title(args.title, args.agent, args.prefix, args.no_prefix)
         except ValueError as exc:
             _emit_json({"status": "error", "error": str(exc)})
             return 2
@@ -2697,6 +2839,12 @@ def cmd_new(args: argparse.Namespace) -> int:
         _emit_json({"status": "error", "error": "Provide --prompt, --message-file, or --init-only."})
         return 2
 
+    try:
+        prompt, tag = _tagged_message(prompt, args.agent, args.tag)
+    except ValueError as exc:
+        _emit_json({"status": "error", "error": str(exc)})
+        return 2
+
     if args.cwd:
         mode = "project"
         work_dir = Path(_expand_and_clean_path(args.cwd))
@@ -2717,7 +2865,7 @@ def cmd_new(args: argparse.Namespace) -> int:
             return 2
 
     backend_choice = getattr(args, "backend", "auto")
-    fallback_fields = {}
+    fallback_fields = {"correlation_id": tag} if tag else {}
     if backend_choice in ("auto", "app-server"):
         supports_app_server = _supports_app_server_stdio(codex_exe)
         if supports_app_server:
@@ -2737,9 +2885,9 @@ def cmd_new(args: argparse.Namespace) -> int:
             )
             fallback_eligible = payload.pop("_fallback_eligible", False)
             if backend_choice != "auto" or not fallback_eligible:
-                _emit_json(payload)
+                _emit_json({**payload, **fallback_fields})
                 return rc
-            fallback_fields = {"backend_fallback_reason": payload["error"]}
+            fallback_fields["backend_fallback_reason"] = payload["error"]
         elif backend_choice == "app-server":
             _emit_json(
                 {
@@ -2753,7 +2901,7 @@ def cmd_new(args: argparse.Namespace) -> int:
             )
             return 2
         else:
-            fallback_fields = {"backend_fallback_reason": "Codex App Server stdio is unavailable."}
+            fallback_fields["backend_fallback_reason"] = "Codex App Server stdio is unavailable."
 
     cmd = [
         str(codex_exe),
@@ -3168,34 +3316,76 @@ def cmd_rename(args: argparse.Namespace) -> int:
     return rc
 
 
-def _sync_message(raw_line: bytes) -> dict | None:
+def _duplicate_user_input(state: dict, payload: dict, text: str) -> bool:
+    """Pair different representations one-to-one within a turn. A turn can have many inputs."""
+    item = payload.get("item")
+    item = item if isinstance(item, dict) else {}
+    message_id = (item.get("id") or payload.get("item_id") or payload.get("itemId")
+                  or payload.get("message_id") or payload.get("messageId") or payload.get("id"))
+    kind = payload["type"]
+    copies = state.setdefault("copies", deque(maxlen=16))
+    for previous in copies:
+        if previous["text"] != text:
+            continue
+        if message_id and previous["id"]:
+            if message_id != previous["id"]:
+                continue
+        elif kind in previous["kinds"]:
+            continue
+        previous["id"] = previous["id"] or message_id
+        previous["kinds"].add(kind)
+        return True
+    copies.append({"text": text, "id": message_id, "kinds": {kind}})
+    return False
+
+
+def _sync_message(raw_line: bytes, input_state: dict | None = None) -> dict | None:
     try:
         event = json.loads(raw_line.decode("utf-8", errors="replace"))
     except (ValueError, RecursionError):
         return None
-    if not isinstance(event, dict) or event.get("type") != "response_item":
+    payload = event.get("payload") if isinstance(event, dict) else None
+    if not isinstance(payload, dict):
         return None
-    payload = event.get("payload")
-    if not isinstance(payload, dict) or payload.get("type") != "message":
-        return None
-    text = extract_message_text(payload)
-    if not text or not text.strip():
-        return None
-
-    role = payload.get("role")
-    if role == "user" and not _is_system_wrapper_user_text(text):
+    event_type = event.get("type")
+    kind = payload.get("type")
+    turn_id = _event_turn_id(payload)
+    if input_state is not None:
+        active = input_state.get("turn_id")
+        if event_type == "event_msg" and kind in _TURN_ENDS:
+            if not active or not turn_id or turn_id == active:
+                input_state.clear()
+            return None
+        # A sync may start mid-turn, before the first copy carrying an explicit turn ID.
+        if (event_type == "event_msg" and kind in _TURN_STARTS) or (active and turn_id and active != turn_id):
+            input_state.clear()
+        if turn_id:
+            input_state["turn_id"] = turn_id
+        else:
+            turn_id = input_state.get("turn_id")
+    text = _event_user_text(event_type, payload)
+    if text and text.strip() and not _is_system_wrapper_user_text(text):
+        if input_state is not None and _duplicate_user_input(input_state, payload, text):
+            return None
         cleaned, tag = _strip_bridge_tag(text)
         return {
             "role": "user",
             "origin": "bridge" if tag else "desktop_or_human",
+            **({"turn_id": turn_id} if turn_id else {}),
+            "agent": _agent_from_tag(tag),
             "correlation_id": tag,
             "text": cleaned.strip(),
             "timestamp": event.get("timestamp"),
         }
-    if role == "assistant" and payload.get("phase") in (None, "final_answer"):
+    if (event_type == "response_item" and kind == "message" and payload.get("role") == "assistant"
+            and payload.get("phase") in (None, "final_answer")):
+        text = extract_message_text(payload)
+        if not text or not text.strip():
+            return None
         return {
             "role": "assistant",
             "origin": "codex",
+            **({"turn_id": turn_id} if turn_id else {}),
             "correlation_id": None,
             "text": text.strip(),
             "timestamp": event.get("timestamp"),
@@ -3211,7 +3401,10 @@ def _sync_single_file(
     *,
     thread_id: str,
     cursor: dict | None = None,
+    input_state: dict | None = None,
 ) -> tuple[int, bool, bool, bool, dict | None, str | None]:
+    if input_state is None:
+        input_state = {}
     committed = start_offset
     partial = False
     truncated = False
@@ -3230,7 +3423,7 @@ def _sync_single_file(
                 if not line.endswith(b"\n"):
                     partial = True
                     break
-                message = _sync_message(line)
+                message = _sync_message(line, input_state)
                 if message is not None:
                     if max_messages > 0 and len(collected) >= max_messages:
                         hit_limit = True
@@ -3342,10 +3535,12 @@ def cmd_sync(args: argparse.Namespace) -> int:
     rotated = False
     has_more = False
     source_truncated = False
+    input_state = {}
 
     while True:
         cur_offset, has_more, truncated, partial, cur_cursor, read_error = _sync_single_file(
-            cur_path, cur_offset, args.max_messages, messages, thread_id=args.thread, cursor=cur_cursor
+            cur_path, cur_offset, args.max_messages, messages, thread_id=args.thread, cursor=cur_cursor,
+            input_state=input_state,
         )
         if truncated:
             source_truncated = True
@@ -3402,9 +3597,11 @@ def _call_app_server_readonly(
     *,
     experimental_api: bool = False,
     cwd: Path | None = None,
+    result_keys: list[str] | None = None,
 ) -> dict[str, dict | None]:
     """Run short-lived read-only JSON-RPC queries without thread/resume or writer locks."""
-    results: dict[str, dict | None] = {method: None for method, _ in calls}
+    keys = result_keys if result_keys is not None else [method for method, _ in calls]
+    results: dict[str, dict | None] = dict.fromkeys(keys)
     if not calls or not _supports_app_server_stdio(codex_exe):
         return results
     env = os.environ.copy()
@@ -3533,11 +3730,11 @@ def _call_app_server_readonly(
         _req(1, "initialize", init_params, deadline)
         _send({"method": "initialized", "params": {}}, deadline)
         next_id = 2
-        for method, params in calls:
+        for key, (method, params) in zip(keys, calls):
             try:
-                results[method] = _req(next_id, method, params, deadline)
+                results[key] = _req(next_id, method, params, deadline)
             except (_AppServerRpcError, ValueError):
-                results[method] = None
+                results[key] = None
             next_id += 1
     except (TimeoutError, EOFError, OSError, RuntimeError, ValueError):
         pass
@@ -3612,11 +3809,15 @@ def _resolve_model(
     query = query.strip().casefold()
     default = config.get("model") or next((s for s, m in catalog.items() if m.get("isDefault")), None)
     generic = query in ("gpt", "codex")
-    if generic:
+    if generic and current_model and (query == "codex" or current_model.casefold().startswith("gpt-")):
+        if current_model not in catalog:
+            return {"status": "unknown", "model": current_model,
+                    "error": "Thread model is missing from the visible catalog."}
+        choices = [current_model]
+    elif generic:
         choices = [s for s in catalog if query == "codex" or s.casefold().startswith("gpt-")]
-        preferred = current_model if current_model in choices else default
-        if preferred in choices:
-            choices = [preferred]
+        if default in choices:
+            choices = [default]
         elif query == "codex":
             choices = []
     else:
@@ -3628,16 +3829,19 @@ def _resolve_model(
 
     slug = choices[0]
     model = catalog[slug]
+    levels = model.get("supportedReasoningEfforts")
     supported = [
-        level["reasoningEffort"] for level in model.get("supportedReasoningEfforts") or []
+        level["reasoningEffort"] for level in levels
         if isinstance(level, dict) and isinstance(level.get("reasoningEffort"), str)
-    ]
+    ] if isinstance(levels, list) else []
     recommended = model.get("defaultReasoningEffort")
     inherited = config.get("model_reasoning_effort")
-    new_args = [] if generic and slug == default else ["--model", slug]
+    new_args = [] if generic and slug == default and not current_model else ["--model", slug]
     result = {"status": "ok", "model": slug, "new_args": new_args}
     if effort is not None:
         effort = effort.strip().casefold()
+        if current_model == slug and not supported:
+            return {"status": "unknown", "model": slug, "error": "Could not verify supported effort levels."}
         if effort not in supported:
             return {"status": "unsupported_effort", "model": slug, "supported_efforts": supported}
         new_args.extend(["--effort", effort])
@@ -3660,12 +3864,22 @@ def cmd_resolve_model(args: argparse.Namespace) -> int:
     if not exe:
         _emit_json({"status": "unavailable", "error": "No local Codex executable found."})
         return 2
+    thread = {}
+    provider = None
+    if args.thread:
+        lookup = [("thread/read", {"threadId": args.thread, "includeTurns": False})]
+        response = _call_app_server_readonly(exe, home, lookup, cwd=cwd).get("thread/read") or {}
+        meta = response.get("thread", response)
+        if _meta_matches_thread(meta, args.thread):
+            thread = response
+            provider = meta.get("modelProvider") or response.get("modelProvider")
+            path = meta.get("cwd") or response.get("cwd")
+            if isinstance(path, str) and Path(path).is_absolute():
+                cwd = Path(path)
     calls = [
         ("config/read", {"cwd": str(cwd), "includeLayers": False}),
         ("model/list", {"includeHidden": False}),
     ]
-    if args.thread:
-        calls.append(("thread/read", {"threadId": args.thread, "includeTurns": False}))
     rpc = _call_app_server_readonly(exe, home, calls, cwd=cwd)
     config = (rpc.get("config/read") or {}).get("config")
     catalog = _read_model_catalog(exe, home, cwd, rpc.get("model/list"))
@@ -3673,12 +3887,19 @@ def cmd_resolve_model(args: argparse.Namespace) -> int:
         _emit_json({"status": "unavailable", "error": "Could not read Codex configuration and the complete model list."})
         return 2
 
-    thread = rpc.get("thread/read") or {}
-    if not args.thread or not _meta_matches_thread(thread.get("thread", thread), args.thread):
-        thread = {}
-    current, current_effort = _thread_model_settings(thread)
-    result = _resolve_model(args.model, args.effort, catalog, config, current)
-    if args.thread and result["status"] == "ok":
+    observed = _thread_settings(thread)
+    current = observed.get("effective_model")
+    current_effort = observed.get("effective_reasoning_effort")
+    configured_provider = config.get("model_provider") or config.get("modelProvider")
+    if provider and configured_provider and provider != configured_provider:
+        result = {"status": "unknown", "error": "The thread and project use different model providers."}
+    elif args.thread and args.model.strip().casefold() == "codex" and not current:
+        result = {"status": "unknown", "error": "Could not verify the current thread model."}
+    else:
+        result = _resolve_model(args.model, args.effort, catalog, config, current)
+    if args.thread and result["status"] == "unknown":
+        result.update(action="unknown", thread_model=current, thread_effort=current_effort)
+    elif args.thread and result["status"] == "ok":
         # Queued messages use the thread settings. Only compare effort when explicitly requested.
         if not current:
             action = "unknown"
@@ -3710,14 +3931,12 @@ def _thread_metadata_summary(codex_home: Path, thread_id: str, cwd: str | None =
     membership = "unknown"
     if state_status == "ok" and state_data is not None:
         projects, _ = parse_codex_projects_from_state(state_data)
-        by_id = {p["id"]: p["name"] for p in projects}
-        by_root = {_norm_path(rp): p["name"] for p in projects for rp in (p.get("root_paths") or [])}
         tpa, pl = _project_thread_state(state_data)
         membership, proj_id = _project_membership(thread_id, tpa, pl)
         if membership == "project":
-            proj_name = by_id.get(proj_id)
-        elif membership == "unknown" and cwd:
-            proj_name = by_root.get(_norm_path(cwd))
+            proj_name = next((p["name"] for p in projects if p["id"] == proj_id), None)
+        elif cwd and thread_id not in tpa and thread_id not in pl:
+            proj_name = _project_names_by_root(projects).get(_norm_path(cwd))
     return {
         "title": title,
         "updated_at": updated_at,
@@ -3793,6 +4012,7 @@ def _extract_app_server_turns_messages(
                 out.append({
                     "role": "user",
                     "origin": "bridge" if tag else "desktop_or_human",
+                    "agent": _agent_from_tag(tag),
                     "correlation_id": tag,
                     "text": clean.strip() if tag else raw_text,
                     "turn_id": turn_id,
@@ -3888,6 +4108,56 @@ def _extract_queue_entry_text(entry: dict) -> str:
     return "\n".join(parts)
 
 
+def _queue_snapshots(
+    exe: Path | None, home: Path, threads: list[str], timeout_sec: float,
+) -> dict[str, tuple[str, list[dict]]]:
+    """One read-only server per page across all threads. Never load a thread to inspect its queue."""
+    snapshots = {tid: ("not_checked", []) for tid in threads}
+    if not exe:
+        return snapshots
+    deadline = time.monotonic() + timeout_sec if timeout_sec > 0 else None
+    waiting = {tid: {"threadId": tid} for tid in threads}
+    seen: set[tuple[str, str]] = set()
+    method = "thread/queue/list"
+    for _ in range(10):
+        if not waiting:
+            break
+        remaining = timeout_sec if deadline is None else deadline - time.monotonic()
+        if deadline is not None and remaining <= 0:
+            break
+        ids = list(waiting)
+        calls = [(method, waiting[tid]) for tid in ids]
+        pages = _call_app_server_readonly(
+            exe, home, calls, timeout_sec=remaining, experimental_api=True,
+            **({"result_keys": ids} if len(ids) > 1 else {}),
+        )
+        waiting = {}
+        for tid in ids:
+            page = pages.get(tid if len(ids) > 1 else method)
+            previous, rows = snapshots[tid]
+            if not isinstance(page, dict):
+                snapshots[tid] = ("unsupported" if previous == "not_checked" else "partial", rows)
+                continue
+            data = next((page[k] for k in ("data", "items", "entries", "queue") if isinstance(page.get(k), list)), None)
+            if data is None or page.get("threadId", tid) != tid:
+                snapshots[tid] = ("partial", rows)
+                continue
+            rows.extend(e for e in data if isinstance(e, dict) and e.get("threadId", e.get("thread_id", tid)) == tid)
+            cursor = page.get("nextCursor") or page.get("next_cursor")
+            snapshots[tid] = ("partial" if cursor else "checked", rows)
+            if isinstance(cursor, str) and cursor and (tid, cursor) not in seen:
+                seen.add((tid, cursor))
+                waiting[tid] = {"threadId": tid, "cursor": cursor}
+    for tid in waiting:
+        snapshots[tid] = ("partial" if snapshots[tid][1] else "timeout", snapshots[tid][1])
+    return snapshots
+
+
+def _queue_receipt(entry: dict) -> str | None:
+    receipt = entry.get("id") or entry.get("queueId") or entry.get("queue_id")
+    return receipt if isinstance(receipt, str) else None
+
+
 def _probe_queue_list(
     codex_exe: Path | None,
     codex_home: Path,
@@ -3896,49 +4166,79 @@ def _probe_queue_list(
     queue_id: str | None,
     tag: str | None,
     timeout_sec: float = 10.0,
+    exclude_queue_id: str | None = None,
 ) -> tuple[str, dict | None]:
     if codex_exe is None or not (queue_id or tag):
         return "not_checked", None
-    deadline = time.monotonic() + timeout_sec if timeout_sec > 0 else None
-    marker = _format_bridge_tag(tag) if tag else None
-    cursor: str | None = None
+    probe, rows = _queue_snapshots(codex_exe, codex_home, [thread_id], timeout_sec)[thread_id]
+    for entry in rows:
+        receipt = _queue_receipt(entry)
+        if exclude_queue_id and receipt == exclude_queue_id:
+            continue
+        _, found = _strip_bridge_tag(_extract_queue_entry_text(entry))
+        if (not queue_id or receipt == queue_id) and (not tag or found == tag):
+            return probe, entry
+    return probe, None
+
+
+def _read_history_rpc(
+    exe: Path, home: Path, thread_id: str, *, metadata_only: bool,
+    max_turns: int, max_messages: int, timeout: float,
+) -> tuple[dict | None, list[dict], bool]:
+    deadline = time.monotonic() + timeout if timeout > 0 else None
+    calls: list[tuple[str, dict]] = [("thread/read", {"threadId": thread_id, "includeTurns": False})]
+    params: dict = {"threadId": thread_id}
+    if not metadata_only:
+        if max_turns > 0:
+            params["limit"] = min(max_turns, 100)
+        calls.append(("thread/turns/list", params))
+    rpc = _call_app_server_readonly(exe, home, calls, timeout_sec=timeout)
+    meta = rpc.get("thread/read")
+    if isinstance(meta, dict) and isinstance(meta.get("thread"), dict):
+        meta = meta["thread"]
+    if metadata_only:
+        return meta, [], True
+
+    page = rpc.get("thread/turns/list")
+    if not isinstance(page, dict):
+        # Older servers may support thread/read but lack thread/turns/list.
+        turns = (meta or {}).get("turns")
+        remaining = deadline - time.monotonic() if deadline is not None else 0
+        if meta and not turns and (deadline is None or remaining > 0):
+            fallback = _call_app_server_readonly(
+                exe, home, [("thread/read", {"threadId": thread_id, "includeTurns": True})], timeout_sec=remaining,
+            ).get("thread/read") or {}
+            turns = (fallback.get("thread") or fallback).get("turns")
+        return meta, _extract_app_server_turns_messages(turns), isinstance(turns, list)
+
+    # Pages arrive newest first. Count turns with visible messages only.
+    pages: list[list[dict]] = []
     seen_cursors: set[str] = set()
-    checked_any = False
-    for _ in range(10):
-        remaining = timeout_sec if deadline is None else max(0.0, deadline - time.monotonic())
-        if deadline is not None and remaining <= 0:
-            return "timeout", None
-        params: dict = {"threadId": thread_id}
-        if cursor is not None:
-            params["cursor"] = cursor
-        rpc = _call_app_server_readonly(
-            codex_exe,
-            codex_home,
-            [("thread/queue/list", params)],
-            timeout_sec=remaining,
-            experimental_api=True,
-        )
-        q_res = rpc.get("thread/queue/list")
-        if not isinstance(q_res, dict):
-            return ("partial" if checked_any else "unsupported"), None
-        checked_any = True
-        entries = q_res.get("data")
-        if not isinstance(entries, list):
-            entries = q_res.get("items") or q_res.get("entries") or q_res.get("queue") or []
-        if isinstance(entries, list):
-            for entry in entries:
-                if not isinstance(entry, dict):
-                    continue
-                eid = entry.get("id") or entry.get("queueId") or entry.get("queue_id")
-                entry_text = _extract_queue_entry_text(entry)
-                if (queue_id and eid == queue_id) or (marker and marker in entry_text):
-                    return "checked", entry
-        next_cursor = q_res.get("nextCursor") or q_res.get("next_cursor")
-        if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
+    turn_ids: set[str] = set()
+    message_count = 0
+    complete = False
+    while isinstance(page, dict):
+        messages = _extract_app_server_turns_messages(page, default_descending=True)
+        pages.append(messages)
+        turn_ids.update(m["turn_id"] for m in messages if isinstance(m.get("turn_id"), str))
+        message_count += len(messages)
+        cursor = page.get("nextCursor") or page.get("next_cursor")
+        if not cursor:
+            complete = True
             break
-        seen_cursors.add(next_cursor)
-        cursor = next_cursor
-    return "checked", None
+        if (max_turns > 0 and len(turn_ids) >= max_turns) or (max_messages > 0 and message_count >= max_messages):
+            break
+        if not isinstance(cursor, str) or cursor in seen_cursors or len(pages) >= 20:
+            break
+        remaining = deadline - time.monotonic() if deadline is not None else 0
+        if deadline is not None and remaining <= 0:
+            break
+        seen_cursors.add(cursor)
+        rpc = _call_app_server_readonly(
+            exe, home, [("thread/turns/list", {**params, "cursor": cursor})], timeout_sec=remaining,
+        )
+        page = rpc.get("thread/turns/list")
+    return meta, [msg for batch in reversed(pages) for msg in batch], complete
 
 
 def cmd_history(args: argparse.Namespace) -> int:
@@ -3953,66 +4253,58 @@ def cmd_history(args: argparse.Namespace) -> int:
         _emit_json({"status": "error", "error": "Thread ID must not be empty."})
         return 2
 
-    codex_exe = find_codex_exe(args.codex_bin)
     plain_shards = _all_plain_rollouts_for_thread(sessions_dir, thread_id)
     compressed_path = find_compressed_rollout_for_thread(sessions_dir, thread_id)
     has_compressed = compressed_path is not None
 
-    rpc_meta: dict | None = None
+    rollout_messages: list[dict] = []
+    input_state: dict = {}
+    rollout_cwd: str | None = None
+    rollout_source = None
+    local_cursor = None
+    local_read_error = False
+    partial_before_rotation = False
+    latest_rollout = plain_shards[-1] if plain_shards else None
+    for shard in plain_shards:
+        meta = read_session_meta(shard)
+        if meta:
+            if isinstance(meta.get("cwd"), str) and meta["cwd"]:
+                rollout_cwd = meta["cwd"]
+            if meta.get("source") is not None:
+                rollout_source = meta.get("source")
+        _, _, _, partial, shard_cursor, read_err = _sync_single_file(
+            shard, 0, 0, rollout_messages, thread_id=thread_id, input_state=input_state
+        )
+        if read_err is not None:
+            local_read_error = True
+        elif shard_cursor is not None:
+            local_cursor = shard_cursor
+        if partial and shard != latest_rollout:
+            # Keep sync on this shard until the pending record is complete.
+            partial_before_rotation = True
+            latest_rollout = shard
+            break
+
+    # The local messages and cursor must come from the same snapshot.
+    meta_sum = _thread_metadata_summary(codex_home, thread_id, rollout_cwd) if rollout_cwd else None
+    need_rpc = local_cursor is None or not meta_sum or not meta_sum["title"]
+    codex_exe = find_codex_exe(args.codex_bin) if need_rpc and not args.rollout_only else None
+    rpc_meta = None
     rpc_messages: list[dict] = []
     rpc_complete = True
-    if codex_exe is not None and not getattr(args, "rollout_only", False):
-        deadline = time.monotonic() + args.timeout if args.timeout > 0 else None
-        rpc = _call_app_server_readonly(
-            codex_exe,
-            codex_home,
-            [
-                ("thread/read", {"threadId": thread_id, "includeTurns": True}),
-                ("thread/turns/list", {"threadId": thread_id}),
-            ],
-            timeout_sec=args.timeout,
+    if codex_exe is not None:
+        rpc_meta, rpc_messages, rpc_complete = _read_history_rpc(
+            codex_exe, codex_home, thread_id, metadata_only=local_cursor is not None,
+            max_turns=args.turns, max_messages=args.max_messages, timeout=args.timeout,
         )
-        read_res = rpc.get("thread/read")
-        if isinstance(read_res, dict):
-            th = read_res.get("thread") if isinstance(read_res.get("thread"), dict) else read_res
-            if isinstance(th, dict):
-                rpc_meta = th
-                rpc_messages = _extract_app_server_turns_messages(th, default_descending=False)
-        if not rpc_messages:
-            first_page = rpc.get("thread/turns/list")
-            if isinstance(first_page, dict):
-                collected_turns: list[dict] = list(first_page.get("turns") or first_page.get("data") or [])
-                next_cursor = first_page.get("nextCursor") or first_page.get("next_cursor")
-                seen_cursors: set[str] = set()
-                pages = 1
-                while isinstance(next_cursor, str) and next_cursor and next_cursor not in seen_cursors:
-                    if pages >= 20 or (deadline is not None and time.monotonic() >= deadline):
-                        rpc_complete = False
-                        break
-                    seen_cursors.add(next_cursor)
-                    remaining = args.timeout if deadline is None else max(0.1, deadline - time.monotonic())
-                    page_rpc = _call_app_server_readonly(
-                        codex_exe,
-                        codex_home,
-                        [("thread/turns/list", {"threadId": thread_id, "cursor": next_cursor})],
-                        timeout_sec=remaining,
-                    )
-                    page = page_rpc.get("thread/turns/list")
-                    if not isinstance(page, dict):
-                        rpc_complete = False
-                        break
-                    collected_turns.extend(page.get("turns") or page.get("data") or [])
-                    next_cursor = page.get("nextCursor") or page.get("next_cursor")
-                    pages += 1
-                if isinstance(next_cursor, str) and next_cursor:
-                    rpc_complete = False
-                rpc_messages = _extract_app_server_turns_messages(
-                    collected_turns, default_descending=True
-                )
+    cwd = rollout_cwd or (rpc_meta or {}).get("cwd")
+    if not isinstance(cwd, str):
+        cwd = None
+    if meta_sum is None:
+        meta_sum = _thread_metadata_summary(codex_home, thread_id, cwd)
 
     if not plain_shards and not rpc_messages and rpc_meta is None:
         if has_compressed:
-            meta_sum = _thread_metadata_summary(codex_home, thread_id)
             _emit_json({
                 "status": "compressed",
                 "thread_id": thread_id,
@@ -4034,33 +4326,12 @@ def cmd_history(args: argparse.Namespace) -> int:
         })
         return 2
 
-    rollout_messages: list[dict] = []
-    rollout_cwd: str | None = None
-    rollout_source = None
-    local_cursor = None
-    local_read_error = False
-    latest_rollout = plain_shards[-1] if plain_shards else None
-    for shard in plain_shards:
-        meta = read_session_meta(shard)
-        if meta:
-            if isinstance(meta.get("cwd"), str) and meta["cwd"]:
-                rollout_cwd = meta["cwd"]
-            if meta.get("source") is not None:
-                rollout_source = meta.get("source")
-        _, _, _, _, shard_cursor, read_err = _sync_single_file(
-            shard, 0, 0, rollout_messages, thread_id=thread_id
-        )
-        if read_err is not None:
-            local_read_error = True
-        elif shard_cursor is not None:
-            local_cursor = shard_cursor
-
     warnings: list[str] = []
     if plain_shards and local_cursor is not None:
         all_messages = rollout_messages
         source_backend = "rollout_files"
         latest_cursor = local_cursor
-        complete = (not has_compressed) and (not local_read_error)
+        complete = not (has_compressed or local_read_error or partial_before_rotation)
     else:
         all_messages = rpc_messages
         source_backend = "app-server" if (rpc_messages or rpc_meta is not None) else "rollout_files"
@@ -4071,12 +4342,6 @@ def cmd_history(args: argparse.Namespace) -> int:
         )
     trimmed = _trim_messages_by_turns(all_messages, max_turns=args.turns, max_messages=args.max_messages)
 
-    cwd = (
-        rpc_meta.get("cwd")
-        if isinstance(rpc_meta, dict) and isinstance(rpc_meta.get("cwd"), str) and rpc_meta.get("cwd")
-        else rollout_cwd
-    )
-    meta_sum = _thread_metadata_summary(codex_home, thread_id, cwd=cwd)
     rpc_title = (
         rpc_meta.get("name") or rpc_meta.get("title")
         if isinstance(rpc_meta, dict) else None
@@ -4087,7 +4352,9 @@ def cmd_history(args: argparse.Namespace) -> int:
     if has_compressed:
         warnings.append("Older compressed (.jsonl.zst) history exists; returned messages cover readable records only.")
     if source_backend == "app-server" and not rpc_complete:
-        warnings.append("App Server turn pagination did not complete; older turns may be omitted.")
+        warnings.append("App Server history may omit older turns.")
+    if partial_before_rotation:
+        warnings.append("An earlier shard ends in a partial record. Sync from the returned cursor once it is complete.")
     if local_read_error:
         warnings.append("One or more local rollout shards could not be read cleanly.")
     warning = " ".join(warnings) if warnings else None
@@ -4100,7 +4367,7 @@ def cmd_history(args: argparse.Namespace) -> int:
         "warning": warning,
         **meta_sum,
         "cwd": cwd,
-        "source": (rpc_meta.get("source") if isinstance(rpc_meta, dict) and rpc_meta.get("source") is not None else rollout_source),
+        "source": rollout_source if rollout_source is not None else (rpc_meta or {}).get("source"),
         "shard_count": len(plain_shards),
         "rollout_path": str(latest_rollout) if latest_rollout else None,
         "total_messages": len(all_messages),
@@ -4112,63 +4379,78 @@ def cmd_history(args: argparse.Namespace) -> int:
     return 0
 
 
+def _last_turn_info(active_id: str | None, terminal: dict | None) -> dict:
+    status = "in_progress" if active_id else (terminal or {}).get("status")
+    if status == "aborted":
+        status = "interrupted"
+    return {
+        "last_turn_id": active_id or (terminal or {}).get("turn_id"),
+        "last_turn_status": status,
+        "queue_likely_paused": status == "interrupted" if status else None,
+    }
+
+
 def _inspect_last_turn_state(
     sessions_dir: Path,
     thread_id: str,
     fallback_path: Path | None = None,
+    *,
+    details_for_turn: str | None = None,
 ) -> dict:
-    """Inspect the latest observed turn state across readable shards of a thread."""
+    """Scan complete records once. The latest turn and the requested turn can differ."""
     shards = _all_plain_rollouts_for_thread(sessions_dir, thread_id)
     if fallback_path is not None and fallback_path.is_file():
         norm_fb = _norm_path(fallback_path)
-        if all(_norm_path(p) != norm_fb for p in shards):
-            ok, _ = _validate_rollout_thread(fallback_path, thread_id)
-            if ok:
-                shards.append(fallback_path)
-                shards.sort(key=_rollout_selection_key)
+        if all(_norm_path(p) != norm_fb for p in shards) and _validate_rollout_thread(fallback_path, thread_id)[0]:
+            shards.append(fallback_path)
+            shards.sort(key=_rollout_selection_key)
     if not shards:
-        return {
-            "last_turn_id": None,
-            "last_turn_status": None,
-            "queue_likely_paused": False,
-        }
-    parser = IncrementalParser(thread_id, shards[0], 0, correlation_id=None)
-    gaps: list[dict] = []
-    last_terminal: dict | None = None
-    while True:
-        term, _ = _advance_watch(parser, sessions_dir, gaps)
-        if term is None:
-            break
-        last_terminal = term
-        parser.last_final_answer = None
-        parser.diagnostics = []
-    if parser.active_turn_id is not None:
-        return {
-            "last_turn_id": parser.active_turn_id,
-            "last_turn_status": "in_progress",
-            "queue_likely_paused": False,
-        }
-    if last_terminal is not None:
-        raw_status = last_terminal.get("status")
-        norm_status = "interrupted" if raw_status in ("aborted", "interrupted") else raw_status
-        return {
-            "last_turn_id": last_terminal.get("turn_id"),
-            "last_turn_status": norm_status,
-            "queue_likely_paused": norm_status == "interrupted",
-        }
-    return {
-        "last_turn_id": None,
-        "last_turn_status": None,
-        "queue_likely_paused": False,
-    }
+        return _last_turn_info(None, None)
+
+    parser = IncrementalParser(thread_id, shards[0], 0)
+    last_terminal = None
+    result = {}
+    for path in shards:
+        try:
+            with path.open("rb") as src:
+                if not _meta_matches_thread(_session_meta_from_line(src.readline()), thread_id):
+                    continue
+                for raw in src:
+                    if not raw.endswith(b"\n") or (b'"event_msg"' not in raw and b'"turn_context"' not in raw):
+                        continue
+                    try:
+                        event = json.loads(raw.decode("utf-8"))
+                    except (ValueError, RecursionError):
+                        continue
+                    payload = event.get("payload") if isinstance(event, dict) else None
+                    if not isinstance(payload, dict):
+                        continue
+                    owner = payload.get("thread_id") or payload.get("threadId")
+                    if owner and (not isinstance(owner, str) or owner.casefold() != thread_id.casefold()):
+                        continue
+                    if event.get("type") == "turn_context":
+                        fields = _turn_fields(payload)
+                        result["last_sandbox"] = fields.get("effective_sandbox")
+                        if details_for_turn and _event_turn_id(payload) == details_for_turn:
+                            result["turn_details"] = fields
+                    terminal = parser._consume_event(event)
+                    if terminal is None:
+                        continue
+                    last_terminal = terminal
+                    if details_for_turn and terminal["turn_id"] == details_for_turn and "turn_cursor" not in result:
+                        result.setdefault("turn_details", {}).update({
+                            k: v for k, v in terminal.items()
+                            if (k.startswith("effective_") or k == "duration_ms") and v is not None
+                        })
+                        result["turn_cursor"] = _source_cursor(src, path, src.tell())
+        except OSError:
+            continue
+    return {**_last_turn_info(parser.active_turn_id, last_terminal), **result}
 
 
 def _queue_pause_diagnosis(delivery_state: str, last_turn_info: dict) -> str | None:
     if last_turn_info.get("queue_likely_paused"):
-        return (
-            "The previous turn ended as interrupted/aborted. Codex Desktop pauses queued messages "
-            "on interrupted threads until the user clicks Continue in Codex App (or start a fresh thread)."
-        )
+        return "The previous turn was interrupted. The queue may be paused. Check Codex App for a Continue option."
     if delivery_state == "queued":
         return (
             "Message is queued and has not started yet. Confirm the thread is open/loaded in Codex App "
@@ -4177,7 +4459,7 @@ def _queue_pause_diagnosis(delivery_state: str, last_turn_info: dict) -> str | N
     return None
 
 
-def cmd_status(args: argparse.Namespace) -> int:
+def _run_status(args: argparse.Namespace) -> tuple[int, dict]:
     codex_home = Path(_expand_and_clean_path(args.codex_home))
     sessions_dir = (
         Path(_expand_and_clean_path(args.sessions_dir))
@@ -4186,22 +4468,19 @@ def cmd_status(args: argparse.Namespace) -> int:
     )
     thread_id = args.thread.strip()
     if not thread_id:
-        _emit_json({"status": "error", "error": "Thread ID must not be empty."})
-        return 2
+        return 2, {"status": "error", "error": "Thread ID must not be empty."}
 
     try:
         sync_cursor = _load_sync_cursor_arg(args)
     except (OSError, ValueError) as exc:
-        _emit_json({"status": "error", "thread_id": thread_id, "error": str(exc)})
-        return 2
+        return 2, {"status": "error", "thread_id": thread_id, "error": str(exc)}
 
-    codex_exe = find_codex_exe(args.codex_bin)
     has_tag = args.tag is not None
     queue_only = (not has_tag) and bool(args.queue_id)
 
     if queue_only:
         queue_probe_state, matched_queue_entry = _probe_queue_list(
-            codex_exe,
+            find_codex_exe(args.codex_bin),
             codex_home,
             thread_id,
             queue_id=args.queue_id,
@@ -4210,7 +4489,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         )
         delivery_state = "queued" if matched_queue_entry is not None else "pending_or_unknown"
         last_turn_info = _inspect_last_turn_state(sessions_dir, thread_id)
-        _emit_json({
+        return 0, {
             "status": delivery_state,
             "delivery_state": delivery_state,
             "thread_id": thread_id,
@@ -4229,8 +4508,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             "blocked": False,
             "relocated": False,
             "note": "Queue-ID-only check does not scan unrelated rollout turns; supply --tag to match a specific rollout turn.",
-        })
-        return 0
+        }
 
     explicit_offset = args.offset
     path_arg = sync_cursor["path"] if sync_cursor is not None else args.path
@@ -4255,7 +4533,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     if rollout_path is None or not rollout_path.exists():
         if has_tag and not initial_gaps:
             queue_probe_state, matched_queue_entry = _probe_queue_list(
-                codex_exe,
+                find_codex_exe(args.codex_bin),
                 codex_home,
                 thread_id,
                 queue_id=args.queue_id,
@@ -4264,12 +4542,12 @@ def cmd_status(args: argparse.Namespace) -> int:
             )
             if matched_queue_entry is not None:
                 last_turn_info = _inspect_last_turn_state(sessions_dir, thread_id)
-                _emit_json({
+                return 0, {
                     "status": "queued",
                     "delivery_state": "queued",
                     "thread_id": thread_id,
                     "correlation_id": args.tag,
-                    "queue_id": args.queue_id,
+                    "queue_id": _queue_receipt(matched_queue_entry),
                     "queue_probe": queue_probe_state,
                     "queue_entry_found": True,
                     "target_seen": False,
@@ -4282,10 +4560,9 @@ def cmd_status(args: argparse.Namespace) -> int:
                     "gaps": [],
                     "blocked": False,
                     "relocated": False,
-                })
-                return 0
+                }
         compressed = find_compressed_rollout_for_thread(sessions_dir, thread_id)
-        _emit_json({
+        return 2, {
             "status": "compressed" if compressed else ("gap" if initial_gaps else "not_found"),
             "thread_id": thread_id,
             "correlation_id": args.tag,
@@ -4294,22 +4571,20 @@ def cmd_status(args: argparse.Namespace) -> int:
             "gaps": initial_gaps,
             "blocked": blocked,
             **({"compressed_path": str(compressed)} if compressed else {}),
-        })
-        return 2
+        }
 
     try:
         with rollout_path.open("rb") as source:
             meta = _session_meta_from_line(source.readline())
             if not _meta_matches_thread(meta, thread_id):
                 actual_tid = (meta.get("id") or meta.get("session_id")) if meta else None
-                _emit_json({
+                return 2, {
                     "status": "thread_mismatch",
                     "thread_id": thread_id,
                     "actual_thread_id": actual_tid,
                     "rollout_path": str(rollout_path),
                     "error": f"Rollout belongs to thread {actual_tid!r}, not {thread_id!r}.",
-                })
-                return 2
+                }
             size = source.seek(0, os.SEEK_END)
             if relocated:
                 start_offset = 0
@@ -4321,7 +4596,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                     or (sync_cursor.get("file_id") is not None and not _rollout_cursor_matches(source, sync_cursor))
                     or _record_boundary(source, start_offset) != start_offset
                 ):
-                    _emit_json({
+                    return 2, {
                         "status": "gap",
                         "thread_id": thread_id,
                         "correlation_id": args.tag,
@@ -4330,8 +4605,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                         "gap": True,
                         "gaps": [_rollout_gap("rollout_changed", rollout_path)],
                         "blocked": True,
-                    })
-                    return 2
+                    }
             else:
                 eff_offset = 0 if explicit_offset is None else explicit_offset
                 requested = size if eff_offset < 0 else min(eff_offset, size)
@@ -4339,8 +4613,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                 if eff_offset > size:
                     initial_gaps.append(_rollout_gap("offset_past_eof", rollout_path))
     except OSError as exc:
-        _emit_json({"status": "error", "thread_id": thread_id, "rollout_path": str(rollout_path), "error": str(exc)})
-        return 2
+        return 2, {"status": "error", "thread_id": thread_id, "rollout_path": str(rollout_path), "error": str(exc)}
 
     parser = IncrementalParser(thread_id, rollout_path, start_offset, args.tag)
     gaps = list(initial_gaps)
@@ -4357,7 +4630,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             parser.last_final_answer = None
             parser.diagnostics = []
         if parser.active_turn_id is not None:
-            _emit_json({
+            return 0, {
                 "status": "in_progress",
                 "delivery_state": "in_progress",
                 "thread_id": thread_id,
@@ -4372,8 +4645,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                 "gaps": gaps,
                 "blocked": bool(blocked or scan_blocked),
                 "relocated": relocated,
-            })
-            return 0
+            }
         if last_terminal is not None:
             last_terminal["queue_id"] = None
             last_terminal["delivery_state"] = last_terminal.get("status")
@@ -4391,9 +4663,8 @@ def cmd_status(args: argparse.Namespace) -> int:
                 last_terminal["queue_likely_paused"] = False
             if relocated:
                 last_terminal["relocated"] = True
-            _emit_json(last_terminal)
-            return 0 if last_terminal.get("status") == "completed" else 1
-        _emit_json({
+            return (0 if last_terminal.get("status") == "completed" else 1), last_terminal
+        return 0, {
             "status": "pending_or_unknown",
             "delivery_state": "pending_or_unknown",
             "thread_id": thread_id,
@@ -4407,25 +4678,23 @@ def cmd_status(args: argparse.Namespace) -> int:
             "gaps": gaps,
             "blocked": bool(blocked or scan_blocked),
             "relocated": relocated,
-        })
-        return 0
+        }
 
     terminal_result, scan_blocked = _advance_watch(parser, sessions_dir, gaps)
     if terminal_result is not None:
-        terminal_result["queue_id"] = args.queue_id
+        terminal_result.setdefault("queue_id", None)
         terminal_result["delivery_state"] = terminal_result.get("status")
         if relocated:
             terminal_result["relocated"] = True
-        _emit_json(terminal_result)
-        return 0 if terminal_result.get("status") == "completed" else 1
+        return (0 if terminal_result.get("status") == "completed" else 1), terminal_result
 
     if parser.target_seen:
-        _emit_json({
+        return 0, {
             "status": "in_progress",
             "delivery_state": "in_progress",
             "thread_id": thread_id,
             "correlation_id": args.tag,
-            "queue_id": args.queue_id,
+            "queue_id": parser.target_queue_id,
             "target_seen": True,
             "turn_id": parser.target_turn_id or parser.active_turn_id,
             "rollout_path": str(parser.path),
@@ -4435,11 +4704,10 @@ def cmd_status(args: argparse.Namespace) -> int:
             "gaps": gaps,
             "blocked": bool(blocked or scan_blocked),
             "relocated": relocated,
-        })
-        return 0
+        }
 
     queue_probe_state, matched_queue_entry = _probe_queue_list(
-        codex_exe,
+        find_codex_exe(args.codex_bin),
         codex_home,
         thread_id,
         queue_id=args.queue_id,
@@ -4448,12 +4716,12 @@ def cmd_status(args: argparse.Namespace) -> int:
     )
     delivery_state = "queued" if matched_queue_entry is not None else "pending_or_unknown"
     last_turn_info = _inspect_last_turn_state(sessions_dir, thread_id, fallback_path=parser.path)
-    _emit_json({
+    return 0, {
         "status": delivery_state,
         "delivery_state": delivery_state,
         "thread_id": thread_id,
         "correlation_id": args.tag,
-        "queue_id": args.queue_id,
+        "queue_id": _queue_receipt(matched_queue_entry) if matched_queue_entry is not None else args.queue_id,
         "queue_probe": queue_probe_state,
         "queue_entry_found": matched_queue_entry is not None,
         "target_seen": False,
@@ -4466,8 +4734,89 @@ def cmd_status(args: argparse.Namespace) -> int:
         "gaps": gaps,
         "blocked": bool(blocked or scan_blocked),
         "relocated": relocated,
-    })
-    return 0
+    }
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    rc, result = _run_status(args)
+    _emit_json(result)
+    return rc
+
+
+def _check_recovered_turn(args: argparse.Namespace, result: dict, queued_receipt: str | None) -> dict:
+    """Check the unread tail after either an immediate or a watched terminal event."""
+    home = Path(_expand_and_clean_path(args.codex_home))
+    sessions = Path(_expand_and_clean_path(args.sessions_dir)) if args.sessions_dir else default_sessions_dir(home)
+    parser = IncrementalParser(args.thread.strip(), Path(result["rollout_path"]), result["end_offset"], args.tag)
+    parser.target_turn_id = result["turn_id"]
+    gaps = result.get("gaps", [])
+    while True:
+        later, blocked = _advance_watch(parser, sessions, gaps)
+        if gaps or blocked:
+            return {"status": "gap", "gap": bool(gaps), "gaps": gaps, "blocked": blocked}
+        if later is None:
+            break
+        if later["status"] == "ambiguous":
+            return later
+
+    # A receipt supplied on the command line is not evidence for a past turn.
+    receipt = result.get("queue_id") or queued_receipt
+    if args.queue_id and receipt != args.queue_id:
+        return {"status": "ambiguous", "error": "Cannot link the supplied queue receipt to this turn."}
+    if not args.queue_id:
+        _, queued = _probe_queue_list(
+            find_codex_exe(args.codex_bin), home, parser.thread_id,
+            queue_id=None, tag=args.tag, timeout_sec=args.timeout, exclude_queue_id=receipt,
+        )
+        if queued is not None:
+            return {"status": "ambiguous", "error": "This marker also appears in the queue."}
+    result["queue_id"] = receipt
+    return result
+
+
+def cmd_recover(args: argparse.Namespace) -> int:
+    """Observe one original delivery. No send callback, state file, or unfiltered fallback."""
+    rc, result = _run_status(args)
+    queued_receipt = result.get("queue_id") if result.get("queue_entry_found") else None
+    if (result["status"] == "in_progress" and args.queue_id and result.get("queue_id")
+            and result["queue_id"] != args.queue_id and not (result.get("gap") or result.get("blocked"))):
+        result = {"status": "ambiguous", "error": "The running turn has a different queue receipt."}
+    state = result.get("resume_state")
+    if result["status"] == "in_progress" and state and state.get("active_turn_id") != state.get("target_turn_id"):
+        # An old start can outlive a missing terminal event while a newer turn proceeds.
+        result.update(status="pending_or_unknown", delivery_state="pending_or_unknown",
+                      diagnosis="No terminal event for this tag, and it is not the active turn.")
+    if (
+        args.wait > 0 and rc == 0 and state
+        and result.get("status") in ("in_progress", "queued")
+        and not (result.get("gap") or result.get("blocked") or result.get("queue_likely_paused"))
+    ):
+        watch_args = argparse.Namespace(
+            thread=args.thread.strip(), tag=args.tag, timeout=args.wait,
+            codex_home=args.codex_home, sessions_dir=args.sessions_dir, path=None, offset=-1,
+            resume_state=json.dumps(state), resume_state_file=None,
+        )
+        rc, result = _run_watch(watch_args, abort_on_gap=True)
+
+    if result["status"] in ("completed", "failed", "aborted") and not (result.get("gap") or result.get("blocked")):
+        result = _check_recovered_turn(args, result, queued_receipt)
+    if result["status"] == "ambiguous":
+        rc = 2
+    if result.get("gap") or result.get("blocked"):
+        # A terminal event after a missing shard does not prove uninterrupted history.
+        rc, result = 2, {
+            "status": "gap", "gap": True, "blocked": True, "gaps": result.get("gaps", []),
+            "error": "Incomplete rollout history. Verify the original turn before continuing.",
+        }
+    state = result.get("resume_state")
+    if state and state.get("context_turn_id") != state.get("target_turn_id"):
+        # While looking for the tag, the parser may have observed an unrelated context.
+        state.update(context_turn_id=None, turn_fields={})
+    result.update(thread_id=args.thread.strip(), correlation_id=args.tag)
+    result.setdefault("queue_id", queued_receipt)
+    result.setdefault("delivery_state", result["status"])
+    _emit_json(result)
+    return rc
 
 
 def cmd_list(args: argparse.Namespace) -> int:
@@ -4496,6 +4845,191 @@ def cmd_list(args: argparse.Namespace) -> int:
             "threads": items,
         }
     )
+    return 0
+
+
+_DISCOVERY_TAIL_BYTES = 512 * 1024
+
+
+def _thread_activity(
+    item: dict, deep: bool, keyword: str, *, include_receipts: bool = False,
+) -> tuple[dict, dict[str, dict], dict]:
+    """Summarize one thread without retaining any messages or guessing a turn from its position."""
+    tid = item["thread_id"]
+    title = item.get("title") or ""
+    label = re.match(r"^\[([^\]]+)\]", title)
+    creator = _AGENT_BY_CODE.get(label[1].casefold()) if label else None
+    creator_source = "title" if creator else None
+    issues = {"compressed"} if item["_has_compressed"] else set()
+    budget = _DISCOVERY_TAIL_BYTES
+    spans = []
+    for path in reversed(item["_shards"]):
+        size = _safe_size(path)
+        if size < 0:
+            issues.add("unreadable")
+            continue
+        start = 0 if deep else max(0, size - budget)
+        if start:
+            issues.add("tail_only")
+        if start < size:
+            spans.append((path, start, size))
+        budget = max(0, budget - size)
+
+    parser = IncrementalParser(tid, Path(item["rollout_path"]), 0)
+    tasks: dict[str, dict] = {}
+    terminals: dict[str, str] = {}
+    last_terminal = None
+    first_user = True
+    for path, start, size in reversed(spans):
+        try:
+            with path.open("rb") as src:
+                if not _meta_matches_thread(_session_meta_from_line(src.readline()), tid):
+                    issues.add("thread_mismatch")
+                    continue
+                if start:
+                    src.seek(start - 1)
+                    src.readline(size - start + 1)  # discard only a record cut at the leading edge
+                while src.tell() < size:
+                    raw = src.readline(size - src.tell())
+                    if not raw.endswith(b"\n"):
+                        issues.add("partial_line")
+                        break
+                    if not any(key in raw for key in (b'"event_msg"', b'"turn_context"', b'codex-bridge-turn', b'"user"')):
+                        continue
+                    try:
+                        event = json.loads(raw.decode("utf-8"))
+                    except (ValueError, RecursionError):
+                        issues.add("invalid_record")
+                        continue
+                    payload = event.get("payload") if isinstance(event, dict) else None
+                    if not isinstance(payload, dict):
+                        continue
+                    owner = payload.get("thread_id") or payload.get("threadId")
+                    if owner and (not isinstance(owner, str) or owner.casefold() != tid.casefold()):
+                        continue
+                    terminal = parser._consume_event(event)
+                    if terminal and terminal["turn_id"]:
+                        last_terminal = terminal
+                        terminals[terminal["turn_id"]] = terminal["status"]
+                    text = _event_user_text(event.get("type"), payload)
+                    if not text or _is_system_wrapper_user_text(text):
+                        continue
+                    body, tag = _strip_bridge_tag(text)
+                    agent = _agent_from_tag(tag)
+                    if first_user and not issues and agent:
+                        creator, creator_source = agent, "first_message"
+                    first_user = False
+                    if not tag:
+                        continue
+                    turn_id = _event_turn_id(payload) or parser.active_turn_id
+                    task = tasks.setdefault(tag, {"tag": tag, "agent": agent, "turn_id": None,
+                                                  "timestamp": event.get("timestamp")})
+                    if include_receipts:
+                        receipt = payload.get("queue_id") or payload.get("queueId")
+                        if isinstance(receipt, str) and receipt:
+                            task["queue_id"] = receipt
+                    if body.strip() == _INIT_ONLY_PROMPT:
+                        task["init_only"] = True
+                    if keyword and keyword in " ".join(body.split()).casefold():
+                        task["matched"] = True
+                    if isinstance(turn_id, str) and turn_id:
+                        if task["turn_id"] and task["turn_id"] != turn_id:
+                            issues.add("duplicate_tag")
+                            task["ambiguous"] = True
+                        task["turn_id"] = turn_id
+        except OSError:
+            issues.add("unreadable")
+
+    for task in tasks.values():
+        turn_id = task["turn_id"]
+        if task.get("ambiguous"):
+            task["status"] = "unknown"
+        elif turn_id in terminals:
+            task["status"] = terminals[turn_id]
+        elif turn_id and turn_id == parser.active_turn_id and not (issues - {"tail_only"}):
+            task["status"] = "in_progress"
+        else:
+            task["status"] = "unknown"
+    latest = next((t for t in reversed(tasks.values()) if not t.get("init_only")), {})
+    summary = {
+        "creator": creator, "creator_source": creator_source,
+        "participants": sorted({t["agent"] for t in tasks.values() if t["agent"]}),
+        "last_participant": latest.get("agent"), "last_status": latest.get("status"),
+        "history_issues": sorted(issues),
+    }
+    last_info = _last_turn_info(parser.active_turn_id, last_terminal)
+    if issues - {"tail_only", "duplicate_tag"}:
+        last_info = _last_turn_info(None, None)
+    return summary, tasks, last_info
+
+
+def cmd_discover(args: argparse.Namespace) -> int:
+    home = Path(_expand_and_clean_path(args.codex_home))
+    sessions = Path(_expand_and_clean_path(args.sessions_dir)) if args.sessions_dir else default_sessions_dir(home)
+    if args.limit < 1 or args.skip < 0:
+        _emit_json({"status": "error", "error": "Use a positive --limit and a non-negative --skip."})
+        return 2
+    items, more = list_recent_threads(
+        sessions, args.limit, cwd_filter=args.cwd, codex_home=home,
+        skip=args.skip, return_has_more=True, include_shards=True,
+    )
+    keyword = " ".join((args.search or "").split()).casefold()
+    pending = args.command == "pending"
+    queues = {}
+    if pending and not args.no_queue and items:
+        queues = _queue_snapshots(find_codex_exe(args.codex_bin), home, [i["thread_id"] for i in items], args.timeout)
+    rows = []
+    incomplete = []
+    for item in items:
+        tid = item["thread_id"]
+        meta = {key: item.get(key) for key in ("thread_id", "title", "project_name", "cwd", "updated_at", "mtime")}
+        summary, tasks, last_info = _thread_activity(item, args.deep, keyword, include_receipts=pending)
+        if summary["history_issues"]:
+            incomplete.append({"thread_id": tid, "issues": summary["history_issues"]})
+        if not pending:
+            if args.agent and args.agent != summary["creator"] and args.agent not in summary["participants"]:
+                continue
+            if not tasks and not summary["creator"]:
+                continue
+            matches = [t for t in tasks.values() if not t.get("init_only") and (
+                not args.agent or t["agent"] == args.agent
+            ) and (not keyword or t.get("matched"))]
+            if keyword and not matches and keyword not in " ".join((item.get("title") or "").split()).casefold():
+                continue
+            row = {**meta, **summary, "last_task": matches[-1] if matches else None}
+            if keyword:
+                row["matching_tasks"] = list(reversed(matches))
+            rows.append(row)
+            continue
+
+        probe, entries = queues.get(tid, ("disabled", []))
+        queued = {}
+        for entry in entries:
+            body, tag = _strip_bridge_tag(_extract_queue_entry_text(entry))
+            if not tag or body.strip() == _INIT_ONLY_PROMPT:
+                continue
+            receipt = _queue_receipt(entry)
+            if receipt and tasks.get(tag, {}).get("queue_id") == receipt:
+                continue
+            queued[tag, receipt] = {
+                "tag": tag, "agent": _agent_from_tag(tag), "queue_id": receipt, "status": "queued",
+                "last_turn_status": last_info["last_turn_status"],
+                "queue_likely_paused": last_info["queue_likely_paused"],
+            }
+        for task in reversed([*tasks.values(), *queued.values()]):
+            if task.get("init_only") or (args.agent and task["agent"] != args.agent):
+                continue
+            if task["status"] in ("in_progress", "unknown", "queued"):
+                rows.append({**meta, **task, "queue_probe": probe})
+
+    result = {
+        "status": "ok", "tasks" if pending else "threads": rows, "scanned": len(items),
+        "has_more": more, "next_skip": args.skip + len(items) if more else None, "incomplete": incomplete,
+    }
+    if pending:
+        result["queue_checks"] = {tid: status for tid, (status, _) in queues.items()}
+        result["note"] = "Historical starts without a completion do not confirm a live process. Verify the exact tag with recover."
+    _emit_json(result)
     return 0
 
 
@@ -4577,14 +5111,6 @@ def cmd_find(args: argparse.Namespace) -> int:
 
 
 def _prepare_queue(args: argparse.Namespace) -> list[str]:
-    title: str | None = None
-    if getattr(args, "title", None) is not None:
-        try:
-            title = _normalize_thread_title(args.title)
-        except ValueError as exc:
-            _emit_json({"status": "error", "error": str(exc)})
-            return 2
-
     if args.message_file:
         try:
             message = Path(_expand_and_clean_path(args.message_file)).read_text(encoding="utf-8-sig")
@@ -4595,9 +5121,7 @@ def _prepare_queue(args: argparse.Namespace) -> list[str]:
     else:
         raise ValueError("Provide --message or --message-file.")
 
-    correlation_id = args.tag
-    if correlation_id and _strip_bridge_tag(message)[1] != correlation_id:
-        message = f"{_format_bridge_tag(correlation_id)}\n{message}"
+    message, args.tag = _tagged_message(message, args.agent, args.tag)
 
     codex_exe = find_codex_exe(
         args.codex_bin, verify_queue=True,
@@ -4762,7 +5286,7 @@ def _run_watch(
                 raise ValueError("path conflicts with resume state")
             if args.offset >= 0 and args.offset != saved_cursor["offset"]:
                 raise ValueError("offset conflicts with resume state")
-            for key in ("active_turn_id", "target_turn_id", "last_final_answer"):
+            for key in ("active_turn_id", "target_turn_id", "target_queue_id", "last_final_answer"):
                 if state.get(key) is not None and not isinstance(state[key], str):
                     raise ValueError(f"resume state has an invalid {key}")
             diagnostics = state.get("diagnostics", [])
@@ -4922,14 +5446,16 @@ def _inspect_rollout_since_cursor(
     start_path: Path,
     start_offset: int,
     start_cursor: dict | None = None,
-) -> tuple[bool, list[dict], int]:
-    """Walk all shards from start_path/start_offset once to detect any gap or unseen human messages."""
+) -> tuple[bool, list[dict], int, set[str]]:
+    """Check for gaps and new human or bridge input across all shards since the cursor."""
     cur_path = start_path
     cur_offset = max(0, start_offset)
     cur_cursor = start_cursor
     gaps: list[dict] = []
     blocked = False
     unseen_human = 0
+    bridge_tags: set[str] = set()
+    input_state = {}
     seen_paths: set[str] = set()
 
     while True:
@@ -4946,6 +5472,7 @@ def _inspect_rollout_since_cursor(
             messages,
             thread_id=thread_id,
             cursor=cur_cursor,
+            input_state=input_state,
         )
         if truncated:
             gap = _rollout_gap("rollout_changed", cur_path)
@@ -4953,6 +5480,7 @@ def _inspect_rollout_since_cursor(
                 gaps.append(gap)
             blocked = True
         unseen_human += sum(1 for m in messages if m.get("origin") == "desktop_or_human")
+        bridge_tags.update(m["correlation_id"] for m in messages if m.get("origin") == "bridge")
 
         missing = not cur_path.is_file()
         if read_error:
@@ -4984,11 +5512,12 @@ def _inspect_rollout_since_cursor(
         cur_cursor = None
 
     has_gap = blocked or bool(gaps)
-    return has_gap, gaps, unseen_human
+    return has_gap, gaps, unseen_human, bridge_tags
 
 
 def cmd_send(args: argparse.Namespace) -> int:
-    args.tag = args.tag or uuid.uuid4().hex
+    if args.agent is None:
+        args.tag = args.tag or uuid.uuid4().hex
     codex_home = Path(_expand_and_clean_path(args.codex_home))
     sessions_dir = (
         Path(_expand_and_clean_path(args.sessions_dir))
@@ -5013,18 +5542,18 @@ def cmd_send(args: argparse.Namespace) -> int:
         _emit_json({**response, "status": "error", "error": str(exc)})
         return 2
 
-    check_unseen_human = sync_cursor is not None or args.offset >= 0
+    check_inputs = sync_cursor is not None or args.offset >= 0
     allow_interrupted = bool(getattr(args, "allow_interrupted", False))
     queue_result = None
     queue_rc = 1
     ready_parser = None
     resync_reason = None
-    paused_turn_info: dict | None = None
+    refusal = {}
     unseen_human_count = 0
     inspect_gaps: list[dict] = []
 
     def dispatch(parser: IncrementalParser, deadline: float | None, blocked: bool) -> bool:
-        nonlocal queue_result, queue_rc, ready_parser, resync_reason, paused_turn_info, unseen_human_count, inspect_gaps
+        nonlocal queue_result, queue_rc, ready_parser, resync_reason, unseen_human_count, inspect_gaps
         ready_parser = parser
         if parser.target_seen:
             queue_result = {
@@ -5041,10 +5570,30 @@ def cmd_send(args: argparse.Namespace) -> int:
                 "error": "The rollout changed or is blocked. Resolve the gap before sending.",
             }
             return False
-        if check_unseen_human:
+        if not allow_interrupted or args.require_sandbox:
+            last_info = _inspect_last_turn_state(sessions_dir, args.thread, fallback_path=parser.path)
+            sandbox = last_info.get("last_sandbox")
+            if args.require_sandbox:
+                response.update(required_sandbox=args.require_sandbox, observed_sandbox=sandbox)
+                if sandbox != args.require_sandbox:
+                    refusal.update(
+                        status="sandbox_mismatch" if sandbox else "sandbox_unknown",
+                        error="The observed sandbox does not match the requirement." if sandbox else
+                              "Could not verify the thread's sandbox. Check Codex App before sending.",
+                    )
+            if not refusal and not allow_interrupted and last_info.get("queue_likely_paused"):
+                diagnosis = _queue_pause_diagnosis("queued", last_info)
+                refusal.update(status="queue_paused_likely", reason="last_turn_interrupted",
+                               diagnosis=diagnosis, error=diagnosis, **last_info)
+            if refusal:
+                queue_result = {"status": "not_attempted", "enqueued": False, "error": refusal["error"]}
+                return False
+
+        # Read the unsynced tail last, after the potentially long turn-state scan.
+        if check_inputs:
             origin_path = Path(sync_cursor["path"]) if sync_cursor is not None else parser.initial_path
             origin_offset = sync_cursor["offset"] if sync_cursor is not None else parser.initial_offset
-            has_gap, found_gaps, unseen = _inspect_rollout_since_cursor(
+            has_gap, found_gaps, unseen, bridge_tags = _inspect_rollout_since_cursor(
                 sessions_dir,
                 args.thread,
                 origin_path,
@@ -5069,19 +5618,14 @@ def cmd_send(args: argparse.Namespace) -> int:
                     "error": f"Detected {unseen} new desktop/human message(s) since last sync. Run sync before sending.",
                 }
                 return False
-        if not allow_interrupted:
-            last_info = _inspect_last_turn_state(sessions_dir, args.thread, fallback_path=parser.path)
-            if last_info.get("queue_likely_paused"):
-                paused_turn_info = last_info
-                queue_result = {
-                    "status": "not_attempted",
-                    "enqueued": False,
-                    "error": (
-                        "The previous turn ended as interrupted/aborted; Codex Desktop pauses queued messages "
-                        "until the user clicks Continue in Codex App. Ask the user to resume in Codex App "
-                        "(or start a fresh thread), or pass --allow-interrupted to enqueue anyway."
-                    ),
-                }
+            if bridge_tags:
+                if args.tag in bridge_tags:
+                    error = "This tag already appears in the rollout. Inspect its status before sending."
+                else:
+                    resync_reason = "unseen_agent_messages"
+                    response["unseen_agent_messages"] = len(bridge_tags)
+                    error = "Another bridge message arrived after sync. Run sync before sending."
+                queue_result = {"status": "not_attempted", "enqueued": False, "error": error}
                 return False
         wait = args.queue_timeout
         if deadline is not None:
@@ -5123,14 +5667,8 @@ def cmd_send(args: argparse.Namespace) -> int:
     else:
         for field in ("enqueued", "queue_id", "resume_warning"):
             response[field] = queue_result.get(field)
-        if paused_turn_info is not None:
-            response.update(
-                status="queue_paused_likely",
-                reason="last_turn_interrupted",
-                **paused_turn_info,
-                diagnosis=_queue_pause_diagnosis("queued", paused_turn_info),
-                error=queue_result.get("error"),
-            )
+        if refusal:
+            response.update(refusal)
             rc = 2
         elif resync_reason is not None:
             response.update(
@@ -5151,13 +5689,16 @@ def cmd_send(args: argparse.Namespace) -> int:
             response["resume_state"] = ready_parser.resume_state()
             response["end_offset"] = ready_parser.offset
             response["rollout_path"] = str(ready_parser.path)
-    if response.get("status") == "timeout" and not response.get("target_seen"):
-        fallback_p = Path(response["rollout_path"]) if response.get("rollout_path") else None
-        timeout_last = _inspect_last_turn_state(sessions_dir, args.thread, fallback_path=fallback_p)
-        response.update(timeout_last)
-        diag = _queue_pause_diagnosis("queued", timeout_last)
-        if diag:
-            response["diagnosis"] = diag
+    if response["enqueued"] is False:
+        response["resume_state"] = None
+    elif response.get("status") == "timeout" and not response.get("target_seen"):
+        if response["enqueued"] is True:
+            fallback_p = Path(response["rollout_path"]) if response.get("rollout_path") else None
+            timeout_last = _inspect_last_turn_state(sessions_dir, args.thread, fallback_path=fallback_p)
+            response.update(timeout_last)
+            response["diagnosis"] = _queue_pause_diagnosis("queued", timeout_last)
+        else:
+            response["diagnosis"] = "Delivery is uncertain. Check the original tag before retrying."
     _emit_json(response)
     return rc
 
@@ -5217,6 +5758,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_new.add_argument("--cwd", default=None, help="Project path (omit for Recent projectless chat)")
     p_new.add_argument("--title", default=None, help="Concise thread title to set via thread/name/set")
+    p_new.add_argument("--agent", help="Sending host for the message marker and default title prefix")
+    p_new.add_argument("--tag", type=_tag_argument, help="First-turn correlation tag (generated with --agent)")
+    prefix = p_new.add_mutually_exclusive_group()
+    prefix.add_argument("--prefix", help="Custom label for this new thread, e.g. Claude")
+    prefix.add_argument("--no-prefix", action="store_true", help="Use the title exactly as supplied without a host label")
     p_new.add_argument("--prompt", default=None)
     p_new.add_argument("--message-file", default=None)
     p_new.add_argument(
@@ -5278,6 +5824,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--max-messages", type=int, default=20)
     p_sync.set_defaults(func=cmd_sync)
 
+    for name, description in (("recent", "Find Codex threads by creating or participating host"),
+                              ("pending", "Check unfinished tagged turns and available queues without sending")):
+        discovery = sub.add_parser(name, help=description)
+        discovery.add_argument("--agent", type=_normalize_agent, help="Host ID, e.g. claude-code or pi")
+        discovery.add_argument("--cwd", help="Require this exact workspace path")
+        if name == "recent":
+            discovery.add_argument("--search", help="Match a title or tagged request on this page")
+        else:
+            discovery.set_defaults(search=None)
+        discovery.add_argument("--limit", type=int, default=5 if name == "recent" else 20, help="Threads to inspect")
+        discovery.add_argument("--skip", type=int, default=0, help="Candidate threads to skip")
+        discovery.add_argument("--deep", action="store_true", help="Inspect all readable records in this page instead of the last 512 KiB per thread")
+        discovery.add_argument("--codex-home", default=str(default_codex_home()))
+        discovery.add_argument("--sessions-dir")
+        if name == "pending":
+            discovery.add_argument("--codex-bin")
+            discovery.add_argument("--no-queue", action="store_true", help="Use local history only")
+            discovery.add_argument("--timeout", type=_finite_duration, default=10.0, help="Queue lookup budget in seconds")
+        discovery.set_defaults(func=cmd_discover)
+
     p_list = sub.add_parser("list", help="List recent local Codex threads")
     p_list.add_argument("--codex-home", default=str(default_codex_home()))
     p_list.add_argument("--sessions-dir", default=None)
@@ -5315,6 +5881,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--codex-bin", default=None)
     p_status.set_defaults(func=cmd_status)
 
+    p_recover = sub.add_parser("recover", help="Check or wait for an existing tagged delivery without resending")
+    p_recover.add_argument("--thread", required=True)
+    p_recover.add_argument("--tag", type=_tag_argument, required=True)
+    p_recover.add_argument("--queue-id", help="Optional original queue receipt ID")
+    p_recover.add_argument("--wait", type=_finite_duration, default=0.0, help="Seconds to listen after checking (0: check only)")
+    p_recover.add_argument("--codex-home", default=str(default_codex_home()))
+    p_recover.add_argument("--sessions-dir")
+    p_recover.add_argument("--codex-bin")
+    p_recover.set_defaults(func=cmd_recover, timeout=10.0, path=None, offset=None)
+
     p_find = sub.add_parser("find", help="Find rollout history and a complete-line cursor")
     p_find.add_argument("--thread", required=True)
     p_find.add_argument("--codex-home", default=str(default_codex_home()))
@@ -5324,6 +5900,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_queue = sub.add_parser("queue", help="Enqueue a message to a Codex thread")
     p_queue.add_argument("--thread", required=True)
+    p_queue.add_argument("--agent", help="Sending host for the queued message marker")
     p_queue.add_argument("--message", default=None)
     p_queue.add_argument("--message-file", default=None)
     p_queue.add_argument("--tag", type=_tag_argument, default=None, help="Optional turn correlation id")
@@ -5349,6 +5926,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_send = sub.add_parser("send", help="Arm the native watcher, enqueue once and await the tagged turn")
     p_send.add_argument("--thread", required=True)
+    p_send.add_argument("--agent", help="Sending host for the queued message marker")
     message = p_send.add_mutually_exclusive_group(required=True)
     message.add_argument("--message")
     message.add_argument("--message-file", help="UTF-8 prompt file")
@@ -5361,9 +5939,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("--remote", help="Codex app-server endpoint")
     p_send.add_argument("--resume", action="store_true", help="Ask Codex to resume an unloaded thread")
     p_send.add_argument(
+        "--require-sandbox", choices=["read-only", "workspace-write", "danger-full-access"],
+        help="Only enqueue if the last observed sandbox matches this mode",
+    )
+    p_send.add_argument(
         "--allow-interrupted",
         action="store_true",
-        help="Allow enqueuing even if the previous rollout turn ended as interrupted/aborted (Codex Desktop may keep the queue paused until Continue is clicked)",
+        help="Allow enqueuing after an interrupted turn even though the queue may be paused",
     )
     p_send.add_argument("--timeout", type=_finite_duration, default=150.0, help="Total watcher budget in seconds (default: 150; 0: unlimited)")
     p_send.add_argument("--queue-timeout", type=_finite_duration, default=30.0, help="Maximum queue command time in seconds (default: 30)")

@@ -217,16 +217,30 @@ python <skills-root>/codex-collaboration/scripts/codex_bridge.py doctor
 ## Walkthrough
 
 1. **Bring in Codex.** Say “Ask Codex to review this migration plan,” “Use GPT to review this plan,” or “Have GPT-6.2 Astra review this plan with max reasoning.” All three use local Codex. Discussing model options or asking how to integrate the GPT API does not trigger a call.
-2. **Choose where to work.** Start under an existing project, register a new project at a chosen path, use Recent without selecting a project, or enter a Thread ID to resume. The agent suggests a same-named project only when the current workspace has no match. The project picker shows the available projects and their paths.
-3. **Open the shared thread.** The agent creates the thread or binds to the supplied ID and reports the ID. Open it yourself in the relevant Codex App project or Recent list. Follow-up work appears in the same conversation as the app consumes queued requests.
+2. **Choose where to work.** Specify a project, path, Recent or Thread ID to use it directly. Otherwise, the agent selects a project automatically only if exactly one project has the same path as the current workspace. If there’s no unique match, the agent asks you to choose.
+3. **Open the shared thread.** The host names new threads after the task and adds its own prefix, for example `[CC] Review migration plan`. Find the thread in the Codex App project or Recent. Continuing a thread keeps its title.
 4. **Step in from Codex App.** Type directly in that thread, for example, “Keep the migration reversible and leave API signatures unchanged.” You can ask questions or redirect the work. For a thread already open in the app, let the app consume the queue and leave ownership of the thread with the app.
 5. **Continue with your host agent.** Tell Antigravity, Claude Code, Pi, or your other agent, “Use that constraint and continue with the rollout checklist.” The agent runs `sync` first, reads your note and Codex’s response, and sends the next request to the same Thread ID.
+
+Short tasks start with `new`. For a long first turn with a specific model or reasoning level, the agent prefers background `new --timeout 0` with the actual task. If you want to open the thread and step in as early as possible, the agent can use `new --init-only`, then `sync` and `send` the task.
 
 New threads inherit the local Codex defaults for model and reasoning effort. For a generic GPT request, the agent checks that the default is a GPT model. If “GPT-6.2” matches both Astra and Sol, the agent asks you to choose. New threads default to `read-only`. The agent uses `workspace-write` when you explicitly request edits.
 
 If a named model cannot use the inherited reasoning effort, the agent uses the model's recommended level and tells you. If a model or effort you explicitly request is unavailable, the agent asks you to choose before sending the task.
 
-Follow-ups stay in the same thread when the model matches and the requested effort is compatible. Since `send` cannot change either setting, switching models or requesting a different effort starts a new thread with the necessary context by default. To keep the original thread, switch the settings in Codex App first.
+Follow-ups reuse the thread when settings match. Asking only for a different reasoning level keeps the original model. If support is unclear, the agent checks before proceeding. A queued message cannot change the model, reasoning level or sandbox. To edit after a read-only review, start a `workspace-write` thread or change settings in Codex App and have the agent verify them.
+
+Before switching models, increasing permissions or replacing a thread, the agent runs `sync` on the original. A replacement receives only the goal, constraints you added, decisions, open questions and original Thread ID.
+
+When mentioning a Codex thread in the reply body, the agent uses its readable title instead of a raw Thread ID (unless you ask for the ID). The default footer follows the answer in your language on one line. GUI hosts use `<sub>...</sub>` and terminals use `*...*`.
+
+<sub>Codex · Payment · [AG] Review payment callbacks · gpt-6.2-astra (max) · 38s · 01a2501f-1bc8-7690-a917-d95cc7b6e7ec</sub>
+
+*Codex · Payment · [AG] Fix callback signatures · new · gpt-6.2-astra (high) · workspace-write · 24s · 01a2501f-1bc8-7690-a917-d95cc7b6e7ec*
+
+The footer uses the confirmed project or Recent and title. It shows `new` only when a new thread is created and omits the status label on continued threads. Only the matching `turn_id` supplies `effective_model`, `effective_reasoning_effort`, `effective_sandbox` and `duration_ms` (or measured `elapsed_ms`). It shows `workspace-write` only when observed and omits unverified fields, read-only labels and approval policy. It never borrows requested settings or another turn's details.
+
+You can say “Ask me which project to use this time, skip the title prefix and show only the model and full Thread ID” or hide the footer entirely. The agent still mentions when you can open a new thread in Codex App (`desktop_source_eligible: true`) and briefly flags fallbacks, timeouts, gaps, uncertain delivery or unverified lock release. The skill keeps no extra configuration file and does not automatically resume work or carry these preferences across sessions.
 
 ```mermaid
 flowchart LR
@@ -241,9 +255,33 @@ flowchart LR
     R --> S
 ```
 
+## Find a conversation or check an interrupted wait
+
+Try “Find the migration review Claude Code joined, even if I renamed it. Check whether it finished without sending it again.” From the repository root, you can also run these commands. Replace `THREAD_ID` and `CORRELATION_ID` with the original `thread_id` and full `correlation_id`.
+
+```sh
+python skills/codex-collaboration/scripts/codex_bridge.py recent --agent claude-code --cwd .
+python skills/codex-collaboration/scripts/codex_bridge.py pending --agent claude-code --cwd .
+python skills/codex-collaboration/scripts/codex_bridge.py recover --thread THREAD_ID --tag CORRELATION_ID --wait 150
+```
+
+`recent` and `pending` check the most recently updated threads first, reading the last 512 KiB of each by default. `--limit` counts threads inspected, so a page may contain fewer matches or none. Use `--skip` for earlier threads or `--deep` to scan all readable records on the page.
+
+`recent --search "migration plan"` matches a title or tagged request. Use the corresponding `tag` in `matching_tasks` for recovery. For a title-only match, check `history` to confirm the intended turn. If several turns share a tag or a receipt cannot be linked to an earlier result, `recover` reports `ambiguous`.
+
+`recover` checks one delivery and supplies no sync cursor. Continue `sync` from your saved cursor to catch messages written while waiting. If you lost it, rebuild context with `history` before adopting its cursor. A null cursor allows a preview only. Keep sync cursors, tags, receipts and background task IDs separate by `thread_id`. Send one request at a time within a thread.
+
+`pending` skips initialization handshakes. For queued items it reports `last_turn_status` and `queue_likely_paused` (`null` when evidence is insufficient). When `queue_likely_paused` is true, the previous turn was interrupted and the queue may be paused. Check in Codex App. If `send` times out with `target_seen: false` and `enqueued: null`, delivery is unknown. Check the original tag before taking further action.
+
+The five-file skill scans Codex session records on demand. It adds no separate storage directory, configuration file, database or background service. An unfinished record does not prove a process is still running. Incomplete or compressed history and unreadable queues can leave the outcome unknown. `recover` never resends a message or restarts a process.
+
 ## Commands
 
 Run the following subcommands with `python path/to/codex_bridge.py`, or `python3` on macOS or Linux when that is the installed Python command.
+
+Use `--agent HOST` with `new`, `send` or `queue` to identify the sender. For `new --title`, the default prefixes are `antigravity` → `[AG]`, `claude-code` → `[CC]`, `pi` → `[Pi]`, `opencode` → `[OC]` and `codex` → `[Codex]`. Use either `--prefix LABEL` to customize the title prefix or `--no-prefix` to omit it. Existing scripts that omit `--agent` get no inferred host prefix.
+
+With `--agent`, the bridge generates a tag or uses the fresh UUID you supply via `--tag`. For example, `--agent claude-code --tag <uuid>` produces `cc.<uuid>`. Keep the full returned `correlation_id` for follow-up checks. Older tags without a host prefix still work unchanged. The marker appears on the first line of the message and cannot authenticate the sender.
 
 | Command | Purpose |
 | --- | --- |
@@ -251,18 +289,23 @@ Run the following subcommands with `python path/to/codex_bridge.py`, or `python3
 | `projects --match PATH` | List Desktop projects and identify the matching workspace. |
 | `open-project --path PATH` | Request project registration via Codex Desktop. Read the returned status to distinguish confirmed registration, a submitted launch, and an unavailable desktop. |
 | `resolve-model --model NAME [--effort LEVEL] [--cwd PATH] [--thread ID]` | Match a generic GPT request or a named model against available models and check the requested effort. This read-only lookup returns `new_args` for `new` and, with `--thread`, guidance on reusing the thread. |
-| `new [--cwd PATH] [--title TITLE] [--model SLUG] [--effort LEVEL] (--message-file FILE \| --init-only)` | Create an interactive thread, set its sidebar title via `thread/name/set`, and run the first turn (`--timeout 0` supported) or a fast `--init-only` handshake. Pass the exact model slug to `--model`. Set reasoning effort with `--effort`. Omit `--cwd` for Recent. |
+| `new [--cwd PATH] [--title TITLE] [--agent HOST] [--tag UUID] [--prefix LABEL \| --no-prefix] [--model SLUG] [--effort LEVEL] (--message-file FILE \| --init-only)` | Create an interactive thread, set its sidebar title via `thread/name/set`, and run the first turn (`--timeout 0` supported) or a fast `--init-only` handshake. Pass the exact model slug to `--model`. Set reasoning effort with `--effort`. Omit `--cwd` for Recent. |
 | `rename --thread ID --title TITLE` | Rename an existing local Codex thread via `thread/name/set` without acquiring its writer lock. |
 | `list [--cwd PATH] [--search TEXT] --limit 8` | List recent local threads (with optional workspace, keyword search, and `--skip` pagination) including compressed entries. |
-| `history --thread ID [--turns 5]` | Read recent turns, title/project metadata, and an initial sync cursor for an existing thread (App Server read with multi-shard rollout fallback). |
+| `recent [--agent HOST] [--cwd PATH] [--search TEXT] [--limit 5] [--skip 0] [--deep]` | Find signs of participation in title prefixes and message tags. Tags can still identify a thread after a manual rename. |
+| `pending [--agent HOST] [--cwd PATH] [--limit 20] [--skip 0] [--deep] [--no-queue]` | Find tagged deliveries with no confirmed end or still in the queue. Use `--no-queue` to check history alone. |
+| `recover --thread ID --tag TAG [--queue-id ID] [--wait 150]` | Check the original delivery once by default. If it is running or queued with no sign of a paused queue or history gap, `--wait 150` keeps listening for up to 150 seconds. |
+| `history --thread ID [--turns 5]` | Read local rollout shards first, fetching missing metadata as needed. Without readable local history, page through App Server turns for a preview without a sync cursor. |
 | `status --thread ID [--tag TAG] [--queue-id ID]` | Diagnose a tagged delivery, queue receipt, or latest observed turn (`completed`, `in_progress`, `queued` when supported, `pending_or_unknown`, `gap`) including `last_turn_status` and `queue_likely_paused`, without blocking or taking a writer lock. |
 | `find --thread ID` | Resolve a thread’s rollout and return its synchronization cursor when readable. |
 | `sync --thread ID --cursor-file FILE` | Read newly recorded messages and return the next synchronization cursor. |
-| `queue --thread ID --tag TAG --message-file FILE` | Low-level one-shot enqueue with a correlation tag. Prefer atomic `send` for normal turns. |
+| `queue --thread ID [--agent HOST] [--tag TAG] --message-file FILE` | Low-level one-shot enqueue. Prefer atomic `send` for normal turns. |
 | `watch --thread ID --resume-state-file FILE` | Native filesystem watcher, primarily for resuming a timed-out `send` or `watch` via `resume_state`. |
-| `send --thread ID --cursor-file FILE --message-file FILE` | Default delivery path for all hosts: verifies the sync cursor (aborting on gaps, unseen human messages, or an interrupted prior turn unless `--allow-interrupted`), arms the native watcher, enqueues once, and awaits the result. |
+| `send --thread ID [--agent HOST] [--tag TAG] [--require-sandbox MODE] --cursor-file FILE --message-file FILE` | Arm the watcher, check the synced cursor, enqueue once and wait. Gaps and unread human or agent input require another sync. An interrupted previous turn blocks delivery unless explicitly allowed with `--allow-interrupted`. |
 
-All four hosts use atomic `send` as the standard delivery path (run in the background on Antigravity and Claude Code, or synchronously on Pi and shell-only hosts). When a result contains `resume_state`, save **that object** to `watch-resume.json` and run `watch --thread ID --resume-state-file watch-resume.json`. If a wait is interrupted, run `status` first to inspect the existing delivery before reattaching `watch`. Advance the separate synchronization cursor only after consuming a `sync` page, including any pages indicated by `has_more`.
+For edits, `send --require-sandbox workspace-write` checks the latest observed sandbox. A mismatch (`sandbox_mismatch`) or an unknown mode (`sandbox_unknown`) prevents enqueueing. This check grants no permissions.
+
+Antigravity and Claude Code run `send` in the background. Pi and shell-only hosts run it synchronously. For manual recovery with a saved `resume_state`, check `status` first. If needed, save just that object to `watch-resume.json` and run `watch --thread ID --resume-state-file watch-resume.json`. Advance the separate synchronization cursor only after reading each `sync` page, continuing while `has_more` is true.
 
 ## Design boundaries and troubleshooting
 

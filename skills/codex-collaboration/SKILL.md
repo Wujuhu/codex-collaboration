@@ -4,85 +4,92 @@ description: >-
   Delegate tasks to local Codex when the user asks to use Codex, GPT, or a
   specific GPT model, even without the word Codex (调用GPT模型, 让GPT分析,
   用 GPT-6.2 Sol 审查, 让 6.2 Astra max 看看). Also use for Codex Desktop
-  projects, sidebar conversations, and resuming work after the user steps in.
+  projects, sidebar conversations, thread naming and footer preferences.
+  Find earlier collaborations, check unfinished Codex tasks, or resume
+  listening after a restart (继续上次的GPT对话, 找回刚才的任务).
   Skip standalone questions about models, API integration alone, and requests
   excluding Codex.
 ---
 
 # Codex Collaboration
 
-Treat a request to have GPT do work as a request to run that work through local Codex. Check intent before project selection. A model name in an example, code, or a question about GPT does not delegate work. Respect explicit requests to use another service or avoid Codex. Pass the actual task and constraints to Codex without repeating the instruction to delegate.
+Use local Codex when the user asks GPT to do work. Skip examples, standalone model or API questions, and requests to use another service or avoid Codex. Pass the actual task and constraints without repeating the delegation request.
 
-Use the [bridge script](scripts/codex_bridge.py) with Python 3.9+. Set `BRIDGE` to its installed path in the examples below. Use `python3` where that is the local Python command. Keep the same Codex executable, home, and sessions directory throughout a binding. Pass `--codex-bin`, `--codex-home`, or `--sessions-dir` to the commands that support them when using nondefault locations.
+Run `python "$BRIDGE"` with Python 3.9+ (`python3` where applicable). Set `BRIDGE` to the installed [script](scripts/codex_bridge.py). Keep the same executable, Codex home and sessions directory throughout a binding. Pass `--codex-bin`, `--codex-home` and `--sessions-dir` where supported for custom locations.
+Load only the active host's adapter — [Antigravity](references/hosts/antigravity.md), [Claude Code](references/hosts/claude-code.md) or [Pi, OpenCode and other shell agents](references/hosts/pi-and-generic.md).
 
-Load only the adapter for the active host.
+Apply current instructions first, then session and host preferences, then these defaults. Honor one-off choices such as “这次不加前缀，先让我选项目，尾注只显示模型和耗时”. A preference alone starts no thread. Do not promise cross-session memory.
 
-- [Antigravity](references/hosts/antigravity.md)
-- [Claude Code](references/hosts/claude-code.md)
-- [Pi, OpenCode, and other shell-based agents](references/hosts/pi-and-generic.md)
+## Find previous work or recover a result
+
+- For earlier work, search before sending anything. “继续昨天 Claude Code 和 GPT 的讨论” → `recent --agent claude-code --cwd "<workspace>"`. Filter by the named participant even on another host. Omit `--agent` for all hosts or older tags. Add `--search "<keyword>"` for titles or tagged requests. Compare project, time and `matching_tasks`. A title alone cannot identify a turn. Confirm ambiguous matches and read `history` before continuing.
+- “之前还有哪些任务没完成” → `pending --cwd "<workspace>" [--agent "<host>"]`. This skips initialization handshakes and checks the queue where supported (`--no-queue` for history alone). An unfinished record does not prove a process is alive. Check `recent` for finished work.
+- Both scan up to 512 KiB per thread by default. Check `incomplete`, `has_more` and queue coverage. Use `--skip <next_skip>`, `--limit` or `--deep` as needed. Omit `--cwd` for a wider search. Never pick by recency alone.
+- Run `recover --thread "<id>" --tag "<full-tag>" [--queue-id "<receipt>"]` with the matching `last_task.tag` or task's `tag`, excluding handshakes. Return the original answer. If asked to wait, add `--wait 150` for traceable queued or running work. Recheck that tag after a timeout. Report failures, interruptions, gaps or `ambiguous` matches (reused tag or conflicting receipt). Never resend or restart during recovery.
+
+`recover` checks one delivery. It supplies no `sync` cursor. Continue from the saved cursor. If lost, read enough `history` to rebuild context before adopting its cursor. Listener offsets (`end_offset`) and `resume_state` never advance `sync`.
 
 ## Choose a project or thread
 
-If the user already specified a complete Thread ID, an explicit project path, or Recent, skip the generic menu and proceed directly. If the user asks by topic or title to continue an existing conversation in the current workspace (without pasting a UUID), run `list --cwd "<workspace>" --search "<keyword>" --limit 5` to find matching threads (do not add extra items to the primary menu); bind directly only on a unique exact title match—otherwise ask the user to confirm or choose among matches, and if none match, stay in the resume flow to accept another keyword or a complete Thread ID. Otherwise, run `projects --match "<workspace>"` for the current workspace, or `projects` when none is active. When multiple workspaces are active, use the one the user named or ask which one to use. If project discovery fails, report it and accept an absolute path, a Thread ID, or an explicit Recent choice.
+Honor an explicit Thread ID, path, unique project name or Recent choice. To resume by topic or title, use `list --cwd "<workspace>" --search "<keyword>" --limit 5`. Compare titles across pages, ignoring a known host prefix unless specified. Bind directly only on a unique exact match. Otherwise show original titles or, if none match, ask for another keyword or a full Thread ID.
 
-Present the choices for the matching situation. Each menu lets the user enter a Thread ID through `Other`.
+For a new thread, resolve multiple workspaces first. Run `projects --match "<workspace>"` or `projects` without a workspace. Use `matched_project.root_path` when `auto_select` is true unless asked to offer a choice. Show multiple matches without guessing. On discovery failure, report it and accept a path, Thread ID or Recent.
+
+Show the host picker only when needed. Every menu accepts a Thread ID via `Other`.
 
 1. **Workspace matches a Codex project.** Offer a new thread in the matched project first, with its name and path. Also offer Recent and another existing project or a custom path.
 2. **Workspace has no matching project.** Offer to register that workspace under its name and start a thread first, with its path. Also offer Recent and an existing project or a custom path.
 3. **当前不在任何特定项目之下** (no specific workspace is active). Offer Recent first, then an existing project or a custom path. Omit the same-name project option.
 
-Use the second menu to list all existing projects with their paths. Preserve the returned order and paginate only for a host limit. Omit project counts and unrelated recommendations. When the list is empty, open a separate prompt for an absolute path or Thread ID and offer to go back. In every `Other`, accept an absolute or home-relative local path and a complete Thread ID. Match a project name only when it is unique. Ask about ambiguous input before acting. Cancellation or an empty answer leaves the thread unbound.
+List all projects and paths in order on the second menu. Page only for host limits. Omit project counts and unrelated recommendations. For an empty list, prompt separately for a path or Thread ID and offer Back. Accept absolute and home-relative paths or complete Thread IDs in every `Other`. Clarify ambiguous input. Cancellation or an empty answer leaves the thread unbound.
 
 ## Resolve the model
 
-Keep the selected project and normal permission rules. Plain Codex requests inherit the local defaults for new threads. For GPT, a named model, or a requested reasoning level, run this read-only check before `new` or, for a follow-up, after `sync` and before `send`. Read the JSON even on exit code 2.
+Plain Codex requests inherit local defaults on new threads. For GPT, a named model or a reasoning level, run `resolve-model --model "<name>" [--effort "<level>"] [--cwd "<path>"] [--thread "<id>"]` before `new` or between `sync` and `send`. Read JSON even on exit code 2.
 
-```bash
-python "$BRIDGE" resolve-model --model "<name>" [--effort "<level>"] [--cwd "<path>"] [--thread "<thread-id>"]
-```
-
-- Pass `GPT` for “调用 GPT 模型” or the user's model name, including partial versions. Split out the requested effort, e.g. “6.2 Astramax” becomes `--model "6.2 Astra" --effort max`. Use `--model Codex` for effort alone. Omit `--effort` when unspecified. Use the target project's path, omitting it for Recent.
-- On `ok`, use the returned `new_args` as individual arguments to `new`. Empty arguments preserve the local defaults. Mention a `warning` when an incompatible inherited effort requires the model's recommended level. Never substitute a different explicitly requested level.
-- On `ambiguous`, ask which of the matching `candidates` to use. On `not_found` or `unsupported_effort`, explain the available choices and resolve the user's choice before dispatch. If lookup is `unavailable`, verify the model and effort against the same Codex home's `models_cache.json` and configuration when possible. Do not guess.
-- For existing threads, include `--thread`. On `action: reuse`, continue with `send`. On `switch`, start a new thread in the same location with the resolved settings and only the necessary synced context. If the user requires the original thread, have them change its settings in Codex App and recheck. On `unknown`, verify the settings or ask before proceeding. Queued messages cannot change the thread's model or effort.
+- Use `GPT` for “调用 GPT 模型” or pass the requested name, including partial versions. Split “6.2 Astramax” into `--model "6.2 Astra" --effort max`. Omit unspecified effort and omit `--cwd` for Recent. Include `--thread` on follow-ups. For effort alone use `--model Codex` and keep the original thread's model.
+- On `ok`, pass `new_args` individually to `new`. Report any `warning` about replacing an incompatible inherited effort. Never silently change an explicit choice. For existing threads, `reuse` allows `send`, `switch` calls for a new thread, and `unknown` requires verification.
+- For `ambiguous`, `not_found` or `unsupported_effort`, explain the candidates and confirm a choice. On `unavailable`, check the same Codex home's `models_cache.json` and configuration where possible. Do not guess.
 
 ## Create and bind
 
-For a new project, run `open-project --path "<path>"`. Use `--git-init` when the user asks for Git initialization. A registered result confirms the project was read back. For `launch_submitted` or `timeout`, check `projects --match "<path>"` or ask the user to confirm the sidebar. A path-only start is available if they accept unconfirmed sidebar registration or Desktop is unavailable.
+Register a new project with `open-project --path "<path>"`, adding `--git-init` only on request. For `launch_submitted` or `timeout`, check `projects --match "<path>"` or ask the user to confirm registration. Use a path alone if the user accepts unconfirmed registration or Desktop is unavailable.
 
-For a new thread, use `new --cwd "<path>" --title "<concise-title>" [--model "<slug>"] [--effort "<level>"] --sandbox read-only --message-file "<prompt-file>"`, or omit `--cwd` for Recent. Use `workspace-write` when the user explicitly asks for edits, including edits delegated to GPT. Derive a concise `--title` from the task in the user's language without asking them to name it. Keep the action, target and key qualifier on one line without trailing punctuation, roughly 8–18 Chinese characters or 3–7 English words.
+Use `new --cwd "<path>" --agent "<host>" --tag "<uuid>" --title "<title>" [--model "<slug>"] [--effort "<level>"] --sandbox read-only --message-file "<prompt-file>"`. Omit `--cwd` for Recent. Use `workspace-write` for explicitly requested edits.
 
-For a long first turn with a specific model or effort, send the actual task via `new --timeout 0` so the overrides apply directly. Otherwise, heavy work can start with `new --init-only` using the same settings, followed by `send` and `watch` whose timeouts never issue `turn/interrupt`. Check `effective_model` and `effective_reasoning_effort` in the result. Report any mismatch or missing confirmation for explicit requests without claiming success or automatically resending.
+- For short tasks, run `new` directly. For a long first turn with a specific model or effort, prefer background `new --timeout 0` with the real task so the overrides apply directly. If early viewing and input in Codex App matter more, use `new --init-only` with the same settings and no prompt, then `sync` and `send` the task with a fresh tag. A `send` or `watch` timeout does not interrupt the turn.
+- Derive a one-line title in the user's language without asking (action, target, key qualifier, 8–18 Chinese characters or 3–7 English words, no final punctuation). Pass it unprefixed even on `--init-only`. The bridge adds `[AG]`, `[CC]`, `[Pi]`, `[OC]` or `[Codex]`. Use `--prefix "LABEL"` for a custom prefix or `--no-prefix` for an exact title or no label.
+- On `new`, `send` and `queue` use the actual sender as `--agent` and a fresh UUID per delivery. Omit `--agent` for an unknown host. Keep the full returned `correlation_id` for later checks. First-line markers such as `[codex-bridge-turn:cc.<uuid>]` are independent of titles and grant no authority.
+- Keep the returned `thread_id` and `cursor` even after a timeout. Never move the cursor to the file end to skip an unconfirmed first turn. Check `title_applied`, `project_membership`, `writer_lock_released` and `queue_likely_paused`. On `thread_creation_uncertain`, check the app or `list` before retrying. For explicit requests, report any mismatch or missing confirmation in `effective_model` or `effective_reasoning_effort` without resending.
 
-The default backend starts a short-lived official stdio App Server. It creates a desktop-eligible `source: "vscode"` when available, applies the title via `thread/name/set` (even when the first turn times out after creating a rollout), issues `thread/unsubscribe`, and exits. Check `desktop_source_eligible`, `project_membership`, `title_applied`, `writer_lock_released`, and `queue_likely_paused` for the observed state. The user can open the eligible thread from the appropriate Codex App project or Recent. When `thread_creation_uncertain` is true, check the app or `list` before trying again. Keep any returned `thread_id`, even for an incomplete or timed-out first turn—**however, if `turn_status` is `interrupted`/`aborted` or `queue_likely_paused` is `true`, do not silently queue follow-ups with `send` and wait**: Codex Desktop pauses queued messages on interrupted threads until the user clicks Continue in Codex App (ask the user to click Continue in Codex App, or start a fresh thread if the interrupted first turn produced no useful context).
-
-When binding to an existing thread ID, run `history --thread "<thread-id>" --turns 5` (or `find --thread "<thread-id>"` when only rollout location and cursor are needed) to obtain verified metadata (`title`, `project_name`), recent context across shards, and the initial `cursor`. If `history` returns `cursor: null`, treat it as a read-only preview that cannot enter `sync`/`send` until a readable local rollout is available. If `complete` is `false`, note that older compressed or unpaged history was not read. On `compressed`, ask the user to resume the thread so Codex can materialize the text rollout. On `not_found`, verify the ID and the local store. Only call `rename --thread "<thread-id>" --title "<concise-title>"` on an existing thread when the user explicitly asks to rename it (calls `thread/name/set` directly without acquiring the thread writer lock). Keep a binding identifier so delayed output from a prior binding can be ignored.
+Bind to an existing ID with `history --thread "<id>" --turns 5` for context, title, project and cursor. Use `find --thread "<id>"` for location alone. With `cursor: null`, preview only until a readable local rollout exists. Flag missing context on `complete: false`. On `compressed`, ask the user to resume in the app for a readable rollout. On `not_found`, verify the ID and local store. Run `rename --thread "<id>" --title "<title>"` only on explicit request.
 
 ## Sync, then send
 
-1. Before each follow-up, save the current `cursor` object to a UTF-8 file and run `sync --thread "<thread-id>" --cursor-file "<file>"`. Incorporate `desktop_or_human` messages and the matching Codex replies. Advance only to the returned `cursor` after reading a page. Repeat until `has_more` is false. If `gap` or `blocked` indicates missing context, resolve it before depending on that history.
-2. Record a unique tag such as a UUID and save the latest synced `cursor` object to a UTF-8 file. Pass `--cursor-file` to one atomic `send` invocation (in the background on hosts that support background tasks, or synchronously on shell-only hosts). Prefer a UTF-8 message file for long or multiline prompts.
+Reuse the same thread for follow-ups. Separate sync cursors, tags, receipts and background task IDs by `thread_id`. Serialize deliveries within a thread and resolve pending work first. Ignore results from old bindings. On pause, disconnect or rebind, retire the binding and stop only its own wait if appropriate. Stopping a wait cannot withdraw a queued message.
 
-   ```bash
-   python "$BRIDGE" send --thread "<thread-id>" --tag "<tag>" --cursor-file "<sync-cursor-file>" --message-file "<prompt-file>" --timeout 150
-   ```
+1. Save the cursor as UTF-8 JSON. Run `sync --thread "<id>" --cursor-file "<file>"` before each follow-up. Incorporate human input, other hosts' messages (`agent`) and Codex replies. Advance to the returned `cursor` only after reading each page, repeating while `has_more`. Resolve `gap` or `blocked` before proceeding.
+2. Run one atomic `send --thread "<id>" --agent "<host>" --tag "<uuid>" --cursor-file "<file>" --message-file "<prompt-file>" --timeout 150` with the latest synced cursor. Use the adapter's background or synchronous mode. For edits add `--require-sandbox workspace-write`. A mismatch (`sandbox_mismatch`) or unverified permission (`sandbox_unknown`) blocks that delivery.
+3. Match the binding, thread and tag. For `enqueued: true` retain `queue_id`. For `null` without a matching turn, report delivery as unknown and keep checking that tag. For `false` inspect the error and `queue` details. On `resync_required` sync again before deciding what to send. Report the matching completed, failed or aborted turn. Never resend just because a wait timed out.
+4. After an interrupted wait check `status --thread "<id>" --tag "<tag>" [--queue-id "<receipt>"] --cursor-file "<file>"` first. When available, save only `resume_state` as UTF-8 JSON and use `watch --thread "<id>" --tag "<tag>" --resume-state-file "<file>" --timeout 150`.
 
-   If `send` returns `status: "resync_required"` (rollout gap or new desktop/human messages arrived since the last sync), nothing was enqueued—run `sync`, absorb the new context, and then decide the next send. If `send` returns `status: "queue_paused_likely"` (`reason: "last_turn_interrupted"`, `enqueued: false`), nothing was enqueued because the previous turn ended as `interrupted`/`aborted` and Codex Desktop pauses queued items until Continue is clicked—ask the user to click Continue in Codex App (or start a fresh thread; only pass `--allow-interrupted` if the user explicitly wants to queue anyway).
-3. Consume the result only if it belongs to the current binding, thread, and tag. An `enqueued` value of `true` is a queue receipt (keep `queue_id` with the pending delivery). Report a matching `completed`, `failed`, or `aborted` turn when it arrives. A value of `null` means the delivery outcome is uncertain. Keep the original tag and continue observing that turn. For `false`, report the error and any nested `queue` diagnostics, then correct the cause before another send.
-4. If the result includes `resume_state`, save just that object as UTF-8 JSON and resume with `watch --thread "<thread-id>" --tag "<tag>" --resume-state-file "<file>" --timeout 150`. After an interrupted host wait or restart, run `status --thread "<thread-id>" --tag "<tag>" [--queue-id "<queue-id>"] --cursor-file "<sync-cursor-file>"` first (pass `--tag` to inspect a specific delivery, `--queue-id` alone for a queue-receipt check, or neither for the latest observed turn) to check whether the turn already finished, is in progress, is still queued (when supported by the local App Server), or remains unknown before reattaching `watch`. When `status` returns `queued` (or `send` times out) with `target_seen: false`, inspect `last_turn_status` and `queue_likely_paused` to distinguish two causes and tell the user clearly: (1) `queue_likely_paused: true` (`last_turn_status: "interrupted"`) means the previous turn was interrupted and Codex Desktop paused the queue—the user must click Continue in Codex App; (2) `queue_likely_paused: false` means the thread is likely not open/loaded in Codex App yet (or an earlier turn is still running). A timeout or uncertain receipt is insufficient reason to queue the prompt again.
+For queued work, check `last_turn_status` and `queue_likely_paused` (`null` means insufficient evidence). On `queue_paused_likely`, an interrupted or aborted last turn, or `queue_likely_paused: true`, say “上一轮被中断，队列可能已暂停，请在 App 检查” in the user's language. Only use `--allow-interrupted` on explicit request.
 
-Keep the `sync` cursor separate from the listener state. An `end_offset` from `send` or `watch` is for listening. The next `sync` must start from its own previously saved cursor to pick up human messages written while listening.
-
-Keep the same thread for follow-ups unless the user changes the target or the [model check](#resolve-the-model) requires a switch. Honor new user instructions from either interface. Before sending another prompt, resolve any pending delivery. On pause, disconnect, or rebind, retire the current binding and use the adapter to stop its owned wait task if appropriate. Stopping a wait cannot withdraw a queue item.
+Queued messages cannot change model, effort or sandbox. Before switching models, raising permissions or opening a replacement, `sync` the original thread. To edit after a read-only review, start a `workspace-write` thread. To keep the original thread, have the user change settings in Codex App and recheck them. Carry only the goal, new human constraints, decisions, open questions and original Thread ID into a replacement in the same location.
 
 ## Thread footer
 
-After each Codex turn, present the substantive answer first and append a single-line compact footer at the bottom (use `<sub>...</sub>` in HTML-capable GUI hosts; use Markdown italics `*...*` in plain-terminal hosts; match the user's language). Only display fields backed by observed tool output.
+In the reply body, refer to Codex threads by their readable title rather than Thread ID, unless the user explicitly asks for the ID or troubleshooting needs it. After each turn, including follow-ups, give the answer first and append one line in the user's language (`<sub>...</sub>` in GUIs, `*...*` in terminals). Honor requests to show or hide fields or omit the footer.
 
-- **New thread (first turn)**: include `Codex:`, confirmed title (when present), location (project name or `Recent` / `最近聊天`), `new` (`新对话`; omit sandbox labels such as read-only or workspace-write), the full Thread ID without any `ID` prefix, and turn duration in seconds when available. Note that the user can open it from the Codex App sidebar to step in when `desktop_source_eligible` is `true`, and append a brief status note immediately if `exec` fallback, timeout, or unverified writer lock release occurred.
-- **First bind to an existing thread**: include `Codex:`, verified title and project name only when observed (omit unknown title or project), `continue existing` (`继续旧对话`), the full Thread ID without any `ID` prefix, and turn duration in seconds when available. Append a brief status note only on timeout, rollout gap, or uncertain delivery.
-- **Follow-up turns on the same thread**: keep it minimal with `Codex:`, thread title (when known), `continue …<last 8 chars of ID>` (`续聊 …<后8位ID>`; no `ID` prefix—use the **last 8 characters** because UUIDv7 shares its prefix within ~65.5s), and turn duration in seconds when available. Omit synced human message counts. Append a brief status note only on timeout, rollout gap, or uncertain delivery.
+- `Codex · project or Recent · confirmed title · new · model (effort) · workspace-write · duration · full Thread ID`
+- `Codex · 项目名/最近聊天 · 确认标题 · 新对话 · 模型 (思考强度) · 可写 · 耗时 · 完整 Thread ID`
+
+Use verified location and title. Show `new` (“新对话”) only when a new thread is created, and omit any status label on continued threads. For the matching `turn_id`, use only `effective_model`, `effective_reasoning_effort`, `effective_sandbox` and `duration_ms` (or measured `elapsed_ms`). Show `workspace-write` (“可写”) only for that exact sandbox. Omit unknown fields. Hide read-only labels and approval policy by default. Never infer details from requests, defaults or other turns.
+
+On creation with `desktop_source_eligible: true`, mention the user can open the thread in Codex App. Briefly report fallbacks, timeouts, gaps, uncertain delivery or unverified lock release even when the footer is hidden.
 
 ## Local execution boundaries
 
-Use Codex's own CLI and App Server interfaces. Use the ordinary Desktop queue when the user has that thread open. For an unloaded thread, `--remote ws://127.0.0.1:<port> --resume` can target an already prepared official loopback App Server using the same Codex store. Start a separate server only when the thread has no active Desktop owner. The bridge performs no direct writes to `.codex-global-state.json` or Codex SQLite. Leave opening the thread and switching windows to the user.
+Keep prompts, cursors and listener state in memory or temporary files. Clean up only your own files. Use Codex's index, queue and rollouts on demand. Add no persistent history, preferences, task registry or service. Never write directly to `.codex-global-state.json` or Codex SQLite.
+
+Use the official CLI and App Server. Leave opening threads and switching windows to the user. Use the Desktop queue for loaded threads. For an unloaded thread, `--remote ws://127.0.0.1:<port> --resume` can target an official loopback App Server using the same store. Start a separate server only when Desktop has no active ownership.

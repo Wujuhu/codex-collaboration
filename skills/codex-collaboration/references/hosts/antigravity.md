@@ -4,6 +4,10 @@ Use the [core protocol](../../SKILL.md). Resolve the workspace from Active Works
 
 ## Project selection with `ask_question`
 
+Use `--agent antigravity` on `new`, `send` and `queue`. Skip the picker for a unique automatic project match or an explicit destination unless the user asks to choose.
+
+After a restart, use [previous work and recovery](../../SKILL.md#find-previous-work-or-recover-a-result) to find the original delivery with `recent` or `pending`. For this host's tasks filter by `antigravity`. Pass the full tagged ID to `recover`, never a host shell task ID.
+
 Use `question` and `options`. Let Antigravity supply `Other`. The bullets below describe option labels, with no number prefixes in the dialog.
 
 - If the workspace matches a Codex project, ask 「选择 Codex 工作区（续接对话请在 Other 输入 Thread ID）」.
@@ -24,12 +28,10 @@ If the project list is empty, open a separate `ask_question` asking for a path o
 
 ## Background command
 
-For heavy first turns on a new thread (such as `max`/`ultra` reasoning), prefer running `new --init-only` first (fast, completes cleanly in a few seconds) and then dispatching the heavy prompt with background `send`. If running a heavy prompt directly inside `new`, launch `new` via background `run_command` with `--timeout 0` (or a generous `--timeout`) and a matching `NotificationTimeoutSeconds` so the bridge does not abort the first turn with `turn/interrupt` and leave the Desktop queue paused.
-
-Use `run_command` for the core `send` command with `WaitMsBeforeAsync: 500` and `NotificationTimeoutSeconds: 180`. Allow enough time for the bridge's own listener deadline and final JSON output. Save the returned task ID with the binding, thread, and tag. Accept its completion notification only for that pending send.
+Use `run_command` with `WaitMsBeforeAsync: 500` for background `new` or `send`. Allow enough time for the command to finish and return JSON. For `send --timeout 150`, set `NotificationTimeoutSeconds: 180`. Keep the task ID with the binding, thread and tag, and accept only matching completion notifications.
 
 Use `manage_task` to stop an owned wait task if the user cancels or rebinds. Treat cancellation after an attempted send as a delivery whose result may be uncertain, and follow the core `status` / `watch` recovery steps with the original tag if the user asks to recover it.
 
 ## Thread footer
 
-Render the core [thread footer](../../SKILL.md#thread-footer) with `<sub>...</sub>` at the end of the reply.
+Wrap the [single-line footer](../../SKILL.md#thread-footer) in `<sub>...</sub>`, including the full Thread ID. Use the user's language.
